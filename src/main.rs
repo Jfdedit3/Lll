@@ -159,7 +159,7 @@ impl Studio {
                 }
                 Event::Build(r) => {
                     self.busy=false;
-                    match r {Ok(text)=>{agent::receive(&mut self.workspace,text);self.status.clear();},Err(e)=>self.status=e}
+                    match r {Ok(text)=>{self.workspace.failed=false;agent::receive(&mut self.workspace,text);self.status.clear();},Err(e)=>{self.workspace.failed=true;self.status=e;}}
                 }
                 Event::Reply(i, r) => {
                     self.busy = false;
@@ -308,7 +308,7 @@ impl Studio {
         self.start_build(ctx,root);
     }
     fn start_build(&mut self,ctx:&egui::Context,root:std::path::PathBuf){
-        self.status.clear();self.busy=true;self.cancel=Arc::new(AtomicBool::new(false));
+        self.workspace.failed=false;self.status.clear();self.busy=true;self.cancel=Arc::new(AtomicBool::new(false));
         let cancel=self.cancel.clone();let tx=self.tx.clone();let ctx=ctx.clone();let provider=self.store.provider;
         let custom=self.store.custom_base.clone();let model=self.store.model.clone();
         let history=self.workspace.history.clone();let context=self.workspace.context.clone();
@@ -342,6 +342,17 @@ impl Studio {
         ui.separator();
         egui::TopBottomPanel::bottom("build_composer").frame(Frame::new().fill(BG).inner_margin(Margin::same(12))).show_inside(ui,|ui|{
             if !self.status.is_empty(){ui.label(RichText::new(&self.status).color(Color32::LIGHT_RED));}
+            if self.workspace.failed && !self.busy {
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(!self.loading&&self.workspace.root.is_some()&&self.models.contains(&self.store.model),egui::Button::new("Réessayer la dernière demande")).clicked(){
+                        if let Some(root)=self.workspace.root.clone(){
+                            let yes=rfd::MessageDialog::new().set_title("Réessayer").set_description(format!("Renvoyer le contexte déjà autorisé à {} ({}) ? Un nouvel appel API peut être facturé.",self.store.provider.name(),self.store.model)).set_buttons(rfd::MessageButtons::YesNo).show();
+                            if yes==rfd::MessageDialogResult::Yes{self.start_build(ctx,root);}
+                        }
+                    }
+                    if ui.button("Changer de modèle").clicked(){self.picker_open=true;self.picker_search.clear();}
+                });
+            }
             if self.workspace.root.is_none(){ui.label("Autorisez un dossier pour envoyer une demande.");}
             Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(22)).inner_margin(Margin::same(10)).show(ui,|ui|{
                 ui.horizontal(|ui|{
@@ -605,7 +616,7 @@ impl eframe::App for Studio {
                 }
                 Page::Settings => {
                     ui.heading("Paramètres");
-                    ui.label("Open Chat Studio 0.4.0 — Windows x64");
+                    ui.label("Open Chat Studio 0.4.1 — Windows x64");
                     ui.label("Moteurs : OpenCode CLI officiel et API HTTPS des fournisseurs sélectionnés. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}

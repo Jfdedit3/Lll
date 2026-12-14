@@ -11,6 +11,7 @@ pub struct Session {
     pub reads:Vec<String>,
     pub edits:Vec<Edit>,
     pub last_task:String,
+    pub failed:bool,
 }
 pub struct Edit {pub relative:String,pub snapshot:build::Snapshot,pub content:String,pub applied:bool}
 #[derive(Deserialize)]

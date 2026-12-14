@@ -71,7 +71,18 @@ fn client() -> backend::Result<reqwest::Client> {
 fn runtime() -> backend::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Impossible d'initialiser le moteur réseau.".into())
 }
-async fn response(r: reqwest::Response) -> backend::Result<Value> {
+fn diagnostic(data: &Value, key: Option<&str>) -> Option<String> {
+    let msg = data.pointer("/error/message").and_then(Value::as_str)
+        .or_else(|| data.get("error").and_then(Value::as_str))
+        .or_else(|| data.get("message").and_then(Value::as_str))?;
+    let mut clean = backend::strip_terminal_codes(msg);
+    if let Some(key) = key.filter(|k| !k.is_empty()) {
+        clean = clean.replace(key, "[clé masquée]");
+    }
+    let clean: String = clean.chars().filter(|c| !c.is_control() || *c == '\n').take(600).collect();
+    if clean.trim().is_empty() {None} else {Some(clean)}
+}
+async fn response(r: reqwest::Response, key: Option<&str>) -> backend::Result<Value> {
     let status = r.status();
     if !status.is_success() {
         let msg = match status.as_u16() {
@@ -80,7 +91,21 @@ async fn response(r: reqwest::Response) -> backend::Result<Value> {
             429 => "Quota ou limite de requêtes atteint.", 400 => "Requête refusée : vérifiez la compatibilité du modèle avec le chat.",
             503 => "Fournisseur temporairement indisponible.", _ => "Requête API échouée.",
         };
-        return Err(format!("{msg} (HTTP {status})"));
+        // Only a bounded, structured diagnostic is shown locally, not the full HTTP body.
+        // Auth errors and custom endpoints use the generic message.
+        let detail = if status.as_u16() == 400 && key.is_some() {
+            let mut r = r;
+            let mut bytes = Vec::new();
+            while let Ok(Some(chunk)) = r.chunk().await {
+                if bytes.len().saturating_add(chunk.len()) > 32768 {break;}
+                bytes.extend_from_slice(&chunk);
+            }
+            serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| diagnostic(&v,key))
+        } else {None};
+        return Err(match detail {
+            Some(d)=>format!("{msg} (HTTP {status})\nDétail API : {d}"),
+            None=>format!("{msg} (HTTP {status})"),
+        });
     }
     r.json().await.map_err(|_| "Réponse JSON invalide du fournisseur.".into())
 }
@@ -134,7 +159,7 @@ async fn fetch_catalog(http: &reqwest::Client, url: &str, key: Option<&str>) -> 
     let mut req=http.get(url).timeout(Duration::from_secs(25));
     if let Some(key)=key {req=req.bearer_auth(key);}
     let r=req.send().await.map_err(|_|"Impossible de joindre le catalogue API (réseau ou délai dépassé).")?;
-    response(r).await
+    response(r, None).await
 }
 pub fn models(provider: Provider, custom: &str) -> backend::Result<ModelCatalog> {
     if provider == Provider::OpenCode {
@@ -174,22 +199,57 @@ pub fn models(provider: Provider, custom: &str) -> backend::Result<ModelCatalog>
         Ok(ModelCatalog{ids,unverified,note})
     })
 }
+fn uses_responses(provider: Provider, model: &str) -> bool {
+    provider == Provider::Xai && model.to_ascii_lowercase().contains("multi-agent")
+}
+fn request_body(provider: Provider, model: &str, messages: &[Message]) -> (&'static str, Value) {
+    let input = messages.iter().map(|m| json!({"role": if m.user {"user"} else {"assistant"}, "content": m.text})).collect::<Vec<_>>();
+    if uses_responses(provider,model) {
+        ("responses",json!({"model":model,"input":input,"stream":false,"store":false,"reasoning":{"effort":"low"}}))
+    } else {
+        ("chat/completions",json!({"model":model,"messages":input,"stream":false}))
+    }
+}
+fn extract_reply(data: &Value, responses: bool) -> backend::Result<String> {
+    if !responses {
+        return data.pointer("/choices/0/message/content").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+            .map(str::to_owned).ok_or_else(||"Le modèle n'a pas renvoyé de réponse textuelle compatible.".into());
+    }
+    if data.get("status").and_then(Value::as_str).is_some_and(|s|s!="completed") {
+        return Err("La Responses API a retourné une réponse incomplète ou échouée. Réessayez sans appliquer de code partiel.".into());
+    }
+    let mut parts = Vec::new();
+    if let Some(items)=data.get("output").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str)!=Some("message"){continue;}
+            if item.get("role").and_then(Value::as_str)!=Some("assistant"){continue;}
+            if let Some(content)=item.get("content").and_then(Value::as_array) {
+                for part in content {
+                    if part.get("type").and_then(Value::as_str)==Some("output_text") {
+                        if let Some(text)=part.get("text").and_then(Value::as_str) {parts.push(text);}
+                    }
+                }
+            }
+        }
+    }
+    let output=parts.join("\n");
+    if !output.trim().is_empty(){return Ok(output);}
+    data.get("output_text").and_then(Value::as_str).filter(|s|!s.trim().is_empty()).map(str::to_owned)
+        .ok_or_else(||"Responses API : aucun texte final de l'assistant.".into())
+}
 pub fn reply(provider: Provider, custom: &str, model: &str, messages: &[Message], cancel: &AtomicBool) -> backend::Result<String> {
     let base = provider.base(custom)?;
     let key = provider.key(custom)?;
-    let body = json!({
-        "model": model,
-        "messages": messages.iter().map(|m| json!({"role": if m.user {"user"} else {"assistant"}, "content": m.text})).collect::<Vec<_>>(),
-        "stream": false
-    });
+    let (endpoint,body)=request_body(provider,model,messages);
     runtime()?.block_on(async {
         let http = client()?;
         let request = async {
-            let r = http.post(format!("{base}/chat/completions")).bearer_auth(key).json(&body).send().await
-                .map_err(|_| "Impossible de joindre le fournisseur (réseau ou délai dépassé).")?;
-            let data = response(r).await?;
-            data.pointer("/choices/0/message/content").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
-                .map(str::to_owned).ok_or_else(|| "Le modèle n'a pas renvoyé de réponse textuelle compatible.".into())
+            let r = http.post(format!("{base}/{endpoint}")).bearer_auth(&key).json(&body)
+                .timeout(Duration::from_secs(if endpoint=="responses"{300}else{180})).send().await
+                .map_err(|_|format!("Impossible de joindre le fournisseur via /{endpoint} (réseau ou délai dépassé)."))?;
+            let data = response(r,if provider==Provider::Custom{None}else{Some(key.as_str())}).await
+                .map_err(|e|format!("/{endpoint} — {e}"))?;
+            extract_reply(&data,endpoint=="responses")
         };
         tokio::select! {
             result = request => result,
@@ -202,6 +262,24 @@ pub fn reply(provider: Provider, custom: &str, model: &str, messages: &[Message]
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn routes_multi_agent_to_responses() {
+        let messages=[Message{user:true,text:"test".into()}];
+        let (endpoint,body)=request_body(Provider::Xai,"grok-4.20-multi-agent-latest",&messages);
+        assert_eq!(endpoint,"responses");
+        assert_eq!(body["input"][0]["content"],"test");
+        assert_eq!(body["store"],false);
+        assert!(body.get("messages").is_none());
+        assert_eq!(request_body(Provider::Xai,"grok-4",&messages).0,"chat/completions");
+        assert_eq!(request_body(Provider::OpenRouter,"x-ai/grok-4.20-multi-agent",&messages).0,"chat/completions");
+    }
+    #[test] fn parses_final_response_only() {
+        let data=json!({"status":"completed","output":[{"type":"reasoning","content":[{"type":"output_text","text":"hidden"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Bonjour"}]}]});
+        assert_eq!(extract_reply(&data,true).unwrap(),"Bonjour");
+        assert!(extract_reply(&json!({"status":"incomplete","output_text":"partial"}),true).is_err());
+    }
+    #[test] fn diagnostic_redacts_key() {
+        assert_eq!(diagnostic(&json!({"error":{"message":"bad key test-secret"}}),Some("test-secret")).unwrap(),"bad key [clé masquée]");
+    }
     #[test] fn official_urls() {
         assert_eq!(Provider::OpenAI.base("").unwrap(), "https://api.openai.com/v1");
         assert_eq!(Provider::Xai.base("").unwrap(), "https://api.x.ai/v1");
