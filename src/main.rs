@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod api;
+use api::Provider;
 use eframe::egui::{self, Color32, RichText, Vec2, Frame, Margin, CornerRadius};
 use serde::{Deserialize, Serialize};
 use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, thread};
@@ -15,16 +17,17 @@ struct Message { user: bool, text: String }
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Chat { title: String, messages: Vec<Message> }
 #[derive(Default, Serialize, Deserialize)]
-struct Store { chats: Vec<Chat>, model: String }
+struct Store { chats: Vec<Chat>, model: String, #[serde(default)] provider: Provider, #[serde(default)] custom_base: String }
 enum Event { Models(backend::Result<Vec<String>>), Reply(usize, backend::Result<String>) }
 #[derive(PartialEq, Clone, Copy)]
-enum Page { Chat, Models, Prompts, Documents, Workspace, Settings }
+enum Page { Chat, Models, Prompts, Documents, Workspace, Settings, Providers }
 
 struct Studio {
     store: Store, selected: usize, page: Page, models: Vec<String>,
     draft: String, search: String, status: String, busy: bool, loading: bool,
     doc: Option<(String, String)>, tx: mpsc::Sender<Event>, rx: mpsc::Receiver<Event>,
     cancel: Arc<AtomicBool>, sidebar: bool,
+    api_key: String, custom_draft: String, manual_model: String, model_search: String,
 }
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -46,9 +49,12 @@ impl Studio {
         if store.chats.is_empty() { store.chats.push(Chat::default()); }
         let selected = store.chats.len()-1;
         let (tx, rx) = mpsc::channel();
+        let custom_draft = store.custom_base.clone();
+        if store.provider != Provider::OpenCode {store.model.clear();}
         let mut app = Self { store, selected, page: Page::Chat, models: vec![], draft: String::new(),
             search: String::new(), status: String::new(), busy: false, loading: false, doc: None, tx, rx,
-            cancel: Arc::new(AtomicBool::new(false)), sidebar: true };
+            cancel: Arc::new(AtomicBool::new(false)), sidebar: true,
+            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new() };
         app.refresh(&cc.egui_ctx);
         app
     }
@@ -71,11 +77,19 @@ impl Studio {
         if self.loading || self.busy { return; }
         self.loading = true;
         let tx = self.tx.clone(); let ctx = ctx.clone();
-        thread::spawn(move || { let _ = tx.send(Event::Models(backend::models())); ctx.request_repaint(); });
+        let provider = self.store.provider; let custom = self.store.custom_base.clone();
+        thread::spawn(move || { let _ = tx.send(Event::Models(api::models(provider, &custom))); ctx.request_repaint(); });
+    }
+    fn set_provider(&mut self, provider: Provider, ctx: &egui::Context) {
+        if self.busy || self.loading || self.store.provider == provider { return; }
+        self.store.provider = provider;
+        self.store.model.clear(); self.models.clear(); self.api_key.clear(); self.manual_model.clear();
+        self.model_search.clear(); self.status.clear(); self.save();
+        if provider == Provider::OpenCode || provider.connected(&self.store.custom_base) { self.refresh(ctx); }
     }
     fn send(&mut self, ctx: &egui::Context) {
         if self.busy || self.loading || self.draft.trim().is_empty() { return; }
-        if !self.models.contains(&self.store.model) { self.status = "Sélectionnez un modèle gratuit disponible.".into(); return; }
+        if !self.models.contains(&self.store.model) { self.status = "Sélectionnez un modèle disponible.".into(); return; }
         let text = self.draft.trim().to_owned();
         let mut full = text.clone();
         if let Some((name, content)) = &self.doc { full.push_str(&format!("\n\nDocument joint ({name}):\n{content}")); }
@@ -83,7 +97,7 @@ impl Studio {
         let mut messages = chat.messages.clone();
         messages.push(Message { user: true, text: full.clone() });
         let transcript = messages.iter().map(|m| format!("{}: {}", if m.user {"User"} else {"Assistant"}, m.text)).collect::<Vec<_>>().join("\n\n");
-        if transcript.encode_utf16().count() > 11000 { self.status = "Contexte trop long. Réduisez le texte ou ouvrez un nouveau chat.".into(); return; }
+        if self.store.provider == Provider::OpenCode && transcript.encode_utf16().count() > 11000 { self.status = "Contexte trop long. Réduisez le texte ou ouvrez un nouveau chat.".into(); return; }
         if chat.title.is_empty() { chat.title = text.chars().take(42).collect(); }
         chat.messages.push(Message { user: true, text: full });
         self.draft.clear(); self.doc = None;
@@ -92,12 +106,12 @@ impl Studio {
     fn retry(&mut self, ctx: &egui::Context) {
         if self.busy || self.loading { return; }
         if !self.models.contains(&self.store.model) {
-            self.status = "Sélectionnez un modèle gratuit disponible.".into(); return;
+            self.status = "Sélectionnez un modèle disponible.".into(); return;
         }
         let chat = &self.store.chats[self.selected];
         if !chat.messages.last().is_some_and(|m| m.user) { return; }
         let transcript = chat.messages.iter().map(|m| format!("{}: {}", if m.user {"User"} else {"Assistant"}, m.text)).collect::<Vec<_>>().join("\n\n");
-        if transcript.encode_utf16().count() > 11000 {
+        if self.store.provider == Provider::OpenCode && transcript.encode_utf16().count() > 11000 {
             self.status = "Contexte trop long. Ouvrez un nouveau chat.".into(); return;
         }
         self.start_reply(ctx, transcript);
@@ -107,7 +121,13 @@ impl Studio {
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone(); let tx = self.tx.clone(); let ctx = ctx.clone();
         let model = self.store.model.clone(); let idx = self.selected;
-        thread::spawn(move || { let _ = tx.send(Event::Reply(idx, backend::reply(&model, &transcript, cancel))); ctx.request_repaint(); });
+        let provider = self.store.provider; let custom = self.store.custom_base.clone();
+        let messages = self.store.chats[idx].messages.clone();
+        thread::spawn(move || {
+            let result = if provider == Provider::OpenCode { backend::reply(&model, &transcript, cancel) }
+                else { api::reply(provider, &custom, &model, &messages, &cancel) };
+            let _ = tx.send(Event::Reply(idx, result)); ctx.request_repaint();
+        });
     }
     fn poll(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
@@ -115,7 +135,14 @@ impl Studio {
                 Event::Models(r) => {
                     self.loading = false;
                     match r {
-                        Ok(m) => { self.models = m; if !self.models.contains(&self.store.model) { self.store.model = self.models[0].clone(); } self.status.clear(); self.save(); }
+                        Ok(m) => {
+                            self.models = m;
+                            if !self.models.contains(&self.store.model) {
+                                if self.store.provider == Provider::OpenCode { self.store.model = self.models.first().cloned().unwrap_or_default(); }
+                                else { self.store.model.clear(); }
+                            }
+                            self.status.clear(); self.save();
+                        }
                         Err(e) => { self.models.clear(); self.status = e; }
                     }
                 }
@@ -154,6 +181,7 @@ impl Studio {
             ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Rechercher un chat").desired_width(f32::INFINITY));
             self.nav(ui, "Workspace", Page::Workspace);
             self.nav(ui, "Modèles", Page::Models);
+            self.nav(ui, "Fournisseurs", Page::Providers);
             self.nav(ui, "Prompts", Page::Prompts);
             self.nav(ui, "Documents", Page::Documents);
             ui.add_space(8.); ui.label(RichText::new("Chats").color(MUTED)); ui.separator();
@@ -172,15 +200,27 @@ impl Studio {
         egui::TopBottomPanel::top("header").frame(Frame::new().fill(BG).inner_margin(Margin::same(12))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if !self.sidebar && ui.button("☰").clicked() {self.sidebar=true;}
+                let mut provider = self.store.provider;
+                ui.add_enabled_ui(!self.busy && !self.loading, |ui| {
+                    egui::ComboBox::from_id_salt("provider").selected_text(provider.name()).show_ui(ui, |ui| {
+                        for p in Provider::ALL { ui.selectable_value(&mut provider, p, p.name()); }
+                    });
+                });
+                self.set_provider(provider, ctx);
                 ui.add_enabled_ui(!self.busy && !self.loading, |ui| {
                     egui::ComboBox::from_id_salt("model").width(240.).selected_text(if self.store.model.is_empty() {"Choisir un modèle"} else {self.store.model.as_str()}).show_ui(ui, |ui| {
-                        for m in &self.models { ui.selectable_value(&mut self.store.model, m.clone(), m); }
+                        ui.add(egui::TextEdit::singleline(&mut self.model_search).hint_text("Filtrer les modèles"));
+                        egui::ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                            for m in &self.models {
+                                if m.to_lowercase().contains(&self.model_search.to_lowercase()) { ui.selectable_value(&mut self.store.model, m.clone(), m); }
+                            }
+                        });
                     });
                 });
                 if ui.add_enabled(!self.busy, egui::Button::new("+")).clicked() {self.new_chat();}
                 if ui.add_enabled(!self.busy && !self.loading, egui::Button::new("Actualiser")).clicked() {self.refresh(ctx);}
                 if ui.button("Paramètres").clicked() {self.page=Page::Settings;}
-                ui.label(RichText::new("OpenCode • Free").color(MUTED));
+                if ui.button("Fournisseurs").clicked() { self.page=Page::Providers; }
             });
         });
     }
@@ -217,6 +257,7 @@ impl Studio {
                     if ui.button("Changer de modèle").clicked() { self.page = Page::Models; }
                 });
             }
+            if self.store.provider != Provider::OpenCode { ui.label(RichText::new("API externe : facturation possible. Le contexte de ce chat est envoyé au fournisseur sélectionné.").color(MUTED)); }
             Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!self.busy,egui::Button::new("+")).clicked(){self.import();}
@@ -240,7 +281,7 @@ impl Studio {
                         if ui.small_button("Copier").clicked(){ctx.copy_text(msg.text.clone());}
                     });
                 }
-                if self.busy {ui.horizontal(|ui|{ui.spinner();ui.label("OpenCode réfléchit…");});}
+                if self.busy {ui.horizontal(|ui|{ui.spinner();ui.label(format!("{} réfléchit…", self.store.provider.name()));});}
             });
         }
     }
@@ -252,16 +293,90 @@ impl eframe::App for Studio {
             match self.page {
                 Page::Chat => self.chat(ui,ctx),
                 Page::Models => {
-                    ui.heading("Modèles gratuits OpenCode");
-                    ui.label("Catalogue chargé depuis le client officiel. Aucun modèle payant proposé.");
+                    ui.heading(format!("Modèles — {}", self.store.provider.name()));
+                    if self.store.provider == Provider::OpenCode { ui.label("Catalogue gratuit du client officiel."); }
+                    else { ui.label("Les modèles de ce fournisseur peuvent être payants. Vérifiez les tarifs avant d'envoyer un message."); }
+                    if ui.button("Gérer les fournisseurs").clicked() { self.page = Page::Providers; }
                     if ui.button("Retour à la conversation").clicked() { self.page = Page::Chat; }
                     if ui.add_enabled(!self.busy&&!self.loading,egui::Button::new("Actualiser le catalogue")).clicked(){self.refresh(ctx);}
                     if self.loading{ui.spinner();}
-                    for m in &self.models {
-                        if ui.add_enabled(!self.busy,egui::Button::new(m).selected(self.store.model==*m)).clicked(){self.store.model=m.clone();}
+                    ui.add(egui::TextEdit::singleline(&mut self.model_search).hint_text("Rechercher un modèle"));
+                    if self.store.provider != Provider::OpenCode {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.manual_model).hint_text("ID exact du modèle"));
+                            if ui.add_enabled(!self.busy && !self.loading, egui::Button::new("Utiliser cet ID")).clicked() {
+                                let id = self.manual_model.trim().to_owned();
+                                if !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_whitespace) && !id.chars().any(char::is_control) {
+                                    if !self.models.contains(&id) { self.models.push(id.clone()); }
+                                    self.store.model = id; self.save();
+                                }
+                            }
+                        });
                     }
+                    egui::ScrollArea::vertical().max_height((ui.available_height()-100.).max(60.)).show(ui, |ui| {
+                        for m in &self.models {
+                            if !m.to_lowercase().contains(&self.model_search.to_lowercase()) {continue;}
+                            if ui.add_enabled(!self.busy,egui::Button::new(m).selected(self.store.model==*m)).clicked(){self.store.model=m.clone();}
+                        }
+                    });
                     if !self.status.is_empty(){ui.label(&self.status);}
-                    if ui.button("Connexion OpenCode").clicked(){if let Err(e)=backend::login(){self.status=e;}}
+                    if self.store.provider == Provider::OpenCode && ui.button("Connexion OpenCode").clicked(){if let Err(e)=backend::login(){self.status=e;}}
+                }
+                Page::Providers => {
+                    ui.heading("Fournisseurs d'intelligence artificielle");
+                    ui.label("Les clés sont enregistrées dans le Gestionnaire d'identifiants Windows, jamais dans l'historique.");
+                    ui.label("Les appels externes peuvent être facturés. Les abonnements web ne donnent pas automatiquement accès aux API.");
+                    let mut provider = self.store.provider;
+                    ui.add_enabled_ui(!self.busy && !self.loading, |ui| {
+                        egui::ComboBox::from_id_salt("provider-settings").selected_text(provider.name()).show_ui(ui, |ui| {
+                            for p in Provider::ALL {ui.selectable_value(&mut provider, p, p.name());}
+                        });
+                    });
+                    self.set_provider(provider, ctx);
+                    if self.store.provider == Provider::OpenCode {
+                        ui.label("Modèles gratuits via le CLI officiel, soumis à ses quotas.");
+                        if ui.button("Connexion OpenCode (terminal)").clicked() {
+                            self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez le catalogue.".into());
+                        }
+                    } else {
+                        if self.store.provider == Provider::Custom {
+                            ui.label("URL de base HTTPS compatible OpenAI (avec /v1 si nécessaire)");
+                            ui.add_enabled(!self.busy && !self.loading,egui::TextEdit::singleline(&mut self.custom_draft).hint_text("https://api.exemple.com/v1").desired_width(420.));
+                            if ui.add_enabled(!self.busy && !self.loading,egui::Button::new("Enregistrer l'URL")).clicked() {
+                                match Provider::Custom.base(&self.custom_draft) {
+                                    Ok(base) => {
+                                        self.store.custom_base=base; self.api_key.clear(); self.models.clear();
+                                        self.store.model.clear(); self.manual_model.clear(); self.status.clear(); self.save();
+                                        if provider.connected(&self.store.custom_base) {self.refresh(ctx);}
+                                    }
+                                    Err(e)=>self.status=e,
+                                }
+                            }
+                        }
+                        if let Ok(base) = provider.base(&self.store.custom_base) {ui.label(format!("API : {base}"));}
+                        ui.label(if provider.connected(&self.store.custom_base) {"Clé enregistrée (validité à vérifier)"} else {"Aucune clé enregistrée"});
+                        ui.label("Clé API personnelle");
+                        ui.add_enabled(!self.busy && !self.loading,egui::TextEdit::singleline(&mut self.api_key).password(true).hint_text("Coller la clé API").desired_width(420.));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(!self.busy && !self.loading && !self.api_key.trim().is_empty(),egui::Button::new("Enregistrer et charger les modèles")).clicked() {
+                                match provider.save_key(&self.store.custom_base, &self.api_key) {
+                                    Ok(())=>{self.api_key.clear(); self.models.clear(); self.store.model.clear(); self.save(); self.refresh(ctx);}
+                                    Err(e)=>self.status=e,
+                                }
+                            }
+                            if ui.add_enabled(!self.busy && !self.loading,egui::Button::new("Déconnecter / supprimer la clé")).clicked() {
+                                match provider.delete_key(&self.store.custom_base) {
+                                    Ok(())=>{self.api_key.clear(); self.models.clear(); self.store.model.clear(); self.status="Clé supprimée du Gestionnaire d'identifiants.".into(); self.save();}
+                                    Err(e)=>self.status=e,
+                                }
+                            }
+                        });
+                    }
+                    if ui.add_enabled(!self.busy && !self.loading,egui::Button::new("Actualiser le catalogue")).clicked(){self.refresh(ctx);}
+                    if self.loading {ui.spinner();}
+                    if ui.button("Choisir un modèle").clicked(){self.page=Page::Models;}
+                    if ui.button("Retour au chat").clicked(){self.page=Page::Chat;}
+                    if !self.status.is_empty(){ui.label(&self.status);}
                 }
                 Page::Prompts => {
                     ui.heading("Prompts");
@@ -271,7 +386,7 @@ impl eframe::App for Studio {
                 }
                 Page::Documents => {
                     ui.heading("Documents");
-                    ui.label("Importer un fichier texte ou source et l'envoyer avec votre prochain message. Le contenu sera transmis à OpenCode.");
+                    ui.label("Importer un fichier texte ou source et l'envoyer avec votre prochain message. Le contenu sera transmis au fournisseur sélectionné.");
                     if ui.add_enabled(!self.busy,egui::Button::new("Importer un document")).clicked(){self.import();}
                 }
                 Page::Workspace => {
@@ -281,8 +396,8 @@ impl eframe::App for Studio {
                 }
                 Page::Settings => {
                     ui.heading("Paramètres");
-                    ui.label("Open Chat Studio 0.1.1 — Windows x64");
-                    ui.label("Moteur : OpenCode CLI officiel. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
+                    ui.label("Open Chat Studio 0.2.0 — Windows x64");
+                    ui.label("Moteurs : OpenCode CLI officiel et API HTTPS des fournisseurs sélectionnés. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}
                     if ui.add_enabled(!self.busy,egui::Button::new("Supprimer la conversation sélectionnée")).clicked(){

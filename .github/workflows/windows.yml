@@ -50,8 +50,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view v0.1.1 2>$null
+          gh release view v0.2.0 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v0.1.1 dist/OpenChatStudio-Setup-x64.exe dist/SHA256.txt --target $env:GITHUB_SHA --prerelease --title "Open Chat Studio 0.1.1" --notes "Windows x64 native preview. Clear quota errors, ANSI cleanup, retry last message. Includes official OpenCode CLI. Unsigned installer."
+            gh release create v0.2.0 dist/OpenChatStudio-Setup-x64.exe dist/SHA256.txt --target $env:GITHUB_SHA --prerelease --title "Open Chat Studio 0.2.0" --notes "Windows x64 native preview. Multiple AI providers, Windows Credential Manager, custom HTTPS API, model discovery. Includes official OpenCode CLI. Unsigned installer."
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
           }
