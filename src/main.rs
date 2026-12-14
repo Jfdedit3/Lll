@@ -2,6 +2,7 @@
 
 mod backend;
 mod api;
+mod build;
 use api::Provider;
 use eframe::egui::{self, Color32, RichText, Vec2, Frame, Margin, CornerRadius};
 use serde::{Deserialize, Serialize};
@@ -18,9 +19,9 @@ struct Message { user: bool, text: String }
 struct Chat { title: String, messages: Vec<Message> }
 #[derive(Default, Serialize, Deserialize)]
 struct Store { chats: Vec<Chat>, model: String, #[serde(default)] provider: Provider, #[serde(default)] custom_base: String }
-enum Event { Models(backend::Result<Vec<String>>), Reply(usize, backend::Result<String>) }
+enum Event { Models(backend::Result<Vec<String>>), Reply(usize, backend::Result<String>), Build(backend::Result<String>) }
 #[derive(PartialEq, Clone, Copy)]
-enum Page { Chat, Models, Prompts, Documents, Workspace, Settings, Providers }
+enum Page { Chat, Models, Prompts, Documents, Workspace, Settings, Providers, Build }
 
 struct Studio {
     store: Store, selected: usize, page: Page, models: Vec<String>,
@@ -28,6 +29,7 @@ struct Studio {
     doc: Option<(String, String)>, tx: mpsc::Sender<Event>, rx: mpsc::Receiver<Event>,
     cancel: Arc<AtomicBool>, sidebar: bool,
     api_key: String, custom_draft: String, manual_model: String, model_search: String,
+    workspace: build::Workspace,
 }
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -54,7 +56,7 @@ impl Studio {
         let mut app = Self { store, selected, page: Page::Chat, models: vec![], draft: String::new(),
             search: String::new(), status: String::new(), busy: false, loading: false, doc: None, tx, rx,
             cancel: Arc::new(AtomicBool::new(false)), sidebar: true,
-            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new() };
+            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new(), workspace: build::Workspace::default() };
         app.refresh(&cc.egui_ctx);
         app
     }
@@ -146,6 +148,18 @@ impl Studio {
                         Err(e) => { self.models.clear(); self.status = e; }
                     }
                 }
+                Event::Build(r) => {
+                    self.busy = false;
+                    match r {
+                        Ok(text) => {
+                            self.workspace.proposal = build::extract(&text).unwrap_or_default();
+                            self.workspace.ready = !self.workspace.proposal.is_empty();
+                            self.workspace.output = text;
+                            self.status = if self.workspace.ready {"Proposition disponible : vérifiez puis autorisez l'écriture.".into()} else {"Aucun bloc de code complet unique détecté. Aucun fichier modifié.".into()};
+                        }
+                        Err(e) => self.status=e,
+                    }
+                }
                 Event::Reply(i, r) => {
                     self.busy = false;
                     match r {
@@ -169,7 +183,7 @@ impl Studio {
         }
     }
     fn nav(&mut self, ui: &mut egui::Ui, name: &str, page: Page) {
-        if ui.add_sized([ui.available_width(), 35.], egui::Button::new(name).fill(if self.page==page {SURFACE} else {SIDE})).clicked() { self.page = page; }
+        if ui.add_enabled(!self.busy, egui::Button::new(name).min_size(Vec2::new(ui.available_width(),35.)).fill(if self.page==page {SURFACE} else {SIDE})).clicked() { self.page = page; }
     }
     fn side(&mut self, ctx: &egui::Context) {
         if !self.sidebar {return;}
@@ -179,6 +193,10 @@ impl Studio {
             ui.add_space(12.);
             if ui.add_enabled(!self.busy, egui::Button::new("+  Nouveau chat").min_size(Vec2::new(ui.available_width(), 36.))).clicked() { self.new_chat(); }
             ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Rechercher un chat").desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!self.busy, egui::Button::new("Chat").selected(self.page==Page::Chat)).clicked() { self.page=Page::Chat; }
+                if ui.add_enabled(!self.busy, egui::Button::new("Build").selected(self.page==Page::Build)).clicked() { self.page=Page::Build; }
+            });
             self.nav(ui, "Workspace", Page::Workspace);
             self.nav(ui, "Modèles", Page::Models);
             self.nav(ui, "Fournisseurs", Page::Providers);
@@ -223,6 +241,78 @@ impl Studio {
                 if ui.button("Fournisseurs").clicked() { self.page=Page::Providers; }
             });
         });
+    }
+    fn build_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Build — assistant de développement");
+        ui.label("Choisissez un dossier puis un fichier. Le modèle reçoit uniquement le fichier autorisé et votre instruction. Aucune commande automatique.");
+        if self.workspace.root.is_none() {
+            ui.label("Accès au projet : non autorisé.");
+            if ui.add_enabled(!self.busy, egui::Button::new("Autoriser un dossier de projet…")).clicked() {
+                if let Some(path)=rfd::FileDialog::new().pick_folder() {
+                    let confirmed=rfd::MessageDialog::new().set_title("Autorisation d'accès").set_description(format!("Autoriser Open Chat Studio à travailler sur les fichiers explicitement sélectionnés dans {} pour cette session ?",path.display())).set_buttons(rfd::MessageButtons::YesNo).show();
+                    if confirmed==rfd::MessageDialogResult::Yes {
+                        match build::grant_root(&path) {Ok(root)=>{self.workspace.root=Some(root);self.status.clear();},Err(e)=>self.status=e}
+                    }
+                }
+            }
+        } else if let Some(root)=self.workspace.root.clone() {
+            ui.label(format!("Dossier autorisé : {}",root.display()));
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!self.busy,egui::Button::new("Révoquer l'accès")).clicked(){self.workspace=build::Workspace::default();self.status.clear();return;}
+                if ui.add_enabled(!self.busy,egui::Button::new("Choisir un fichier")).clicked(){
+                    if let Some(path)=rfd::FileDialog::new().set_directory(&root).pick_file(){
+                        match build::resolve(&root,&path){Ok(p)=>{self.workspace.target=Some(p);self.workspace.original=None;self.workspace.ready=false;self.workspace.output.clear();self.workspace.proposal.clear();},Err(e)=>self.status=e}
+                    }
+                }
+                if ui.add_enabled(!self.busy,egui::Button::new("Nouveau fichier")).clicked(){
+                    if let Some(path)=rfd::FileDialog::new().set_directory(&root).save_file(){
+                        match build::resolve(&root,&path){Ok(p)=>{self.workspace.target=Some(p);self.workspace.original=None;self.workspace.ready=false;self.workspace.output.clear();self.workspace.proposal.clear();},Err(e)=>self.status=e}
+                    }
+                }
+                if ui.add_enabled(!self.busy,egui::Button::new("Ouvrir PowerShell")).clicked(){
+                    let confirmed=rfd::MessageDialog::new().set_title("Terminal Windows").set_description("Ouvrir PowerShell dans le dossier du projet ? Ce terminal utilise vos droits Windows habituels et n'est pas isolé. Aucune commande IA ne sera lancée.").set_buttons(rfd::MessageButtons::YesNo).show();
+                    if confirmed==rfd::MessageDialogResult::Yes {if let Err(e)=build::terminal(&root){self.status=e;}}
+                }
+            });
+            if self.workspace.root.is_none(){return;}
+            if let Some(path)=self.workspace.target.clone(){
+                ui.label(format!("Fichier sélectionné : {}",path.display()));
+                ui.add_enabled(!self.busy,egui::TextEdit::multiline(&mut self.workspace.task).hint_text("Ex. Corrige cette erreur, ajoute cette fonction…").desired_rows(3).desired_width(f32::INFINITY));
+                if ui.add_enabled(!self.busy&&!self.loading&&!self.workspace.task.trim().is_empty()&&self.models.contains(&self.store.model),egui::Button::new("Autoriser la lecture et générer")).clicked(){
+                    let confirmed=rfd::MessageDialog::new().set_title("Autoriser la transmission").set_description(format!("Lire le contenu de {} et l'envoyer à {} ({}) avec votre instruction ? Vérifiez qu'il ne contient aucun secret.",path.display(),self.store.provider.name(),self.store.model)).set_buttons(rfd::MessageButtons::YesNo).show();
+                    if confirmed==rfd::MessageDialogResult::Yes {
+                        match build::snapshot(&root,&path) {
+                            Ok(snap)=>{
+                                self.workspace.original=Some(snap.clone());self.workspace.output.clear();self.workspace.proposal.clear();self.workspace.ready=false;
+                                self.status.clear();self.busy=true;self.cancel=Arc::new(AtomicBool::new(false));
+                                let cancel=self.cancel.clone();let tx=self.tx.clone();let ctx=ctx.clone();let provider=self.store.provider;
+                                let custom=self.store.custom_base.clone();let model=self.store.model.clone();let task=self.workspace.task.clone();
+                                thread::spawn(move || {let _=tx.send(Event::Build(build::request(provider,&custom,&model,&task,&snap,cancel)));ctx.request_repaint();});
+                            }
+                            Err(e)=>self.status=e,
+                        }
+                    }
+                }
+            } else {ui.label("Sélectionnez un fichier existant ou créez un nouveau fichier.");}
+            if self.busy {ui.horizontal(|ui|{ui.spinner();if ui.button("Arrêter").clicked(){self.cancel.store(true,Ordering::Relaxed);}});}
+            if self.workspace.ready && !self.busy {
+                ui.label("Aperçu de la proposition (modifiable) — le contenu complet remplacera le fichier.");
+                if ui.button("Autoriser et appliquer la modification").clicked(){
+                    if let Some(snap)=self.workspace.original.clone() {
+                        let confirmed=rfd::MessageDialog::new().set_title("Autoriser l'écriture").set_description(format!("Écrire le contenu affiché dans {} ? Cette action remplace le fichier existant s'il y en a un.",snap.path.display())).set_buttons(rfd::MessageButtons::YesNo).show();
+                        if confirmed==rfd::MessageDialogResult::Yes {
+                            match build::apply(&root,&snap,&self.workspace.proposal){Ok(())=>{self.status="Fichier enregistré.".into();self.workspace.ready=false;self.workspace.original=None;},Err(e)=>self.status=e}
+                        }
+                    }
+                }
+                egui::ScrollArea::vertical().id_salt("proposal").max_height((ui.available_height()-80.).max(80.)).show(ui,|ui|{
+                    ui.add(egui::TextEdit::multiline(&mut self.workspace.proposal).code_editor().desired_width(f32::INFINITY).desired_rows(16));
+                });
+            } else if !self.workspace.output.is_empty(){
+                egui::ScrollArea::vertical().max_height((ui.available_height()-60.).max(80.)).show(ui,|ui|{ui.add(egui::Label::new(&self.workspace.output).selectable(true).wrap());});
+            }
+        }
+        if !self.status.is_empty(){ui.label(&self.status);}
     }
     fn welcome(&mut self, ui: &mut egui::Ui) {
         ui.add_space((ui.available_height()*0.22).max(15.));
@@ -292,6 +382,7 @@ impl eframe::App for Studio {
         egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::same(20))).show(ctx, |ui| {
             match self.page {
                 Page::Chat => self.chat(ui,ctx),
+                Page::Build => self.build_page(ui,ctx),
                 Page::Models => {
                     ui.heading(format!("Modèles — {}", self.store.provider.name()));
                     if self.store.provider == Provider::OpenCode { ui.label("Catalogue gratuit du client officiel."); }
@@ -396,7 +487,7 @@ impl eframe::App for Studio {
                 }
                 Page::Settings => {
                     ui.heading("Paramètres");
-                    ui.label("Open Chat Studio 0.2.0 — Windows x64");
+                    ui.label("Open Chat Studio 0.3.0 — Windows x64");
                     ui.label("Moteurs : OpenCode CLI officiel et API HTTPS des fournisseurs sélectionnés. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}
