@@ -1,5 +1,5 @@
 #define AppName "Open Chat Studio"
-#define AppVersion "0.3.0"
+#define AppVersion "0.3.1"
 [Setup]
 AppId={{8E346EAF-DA19-4F29-982D-4D7771C8C811}
 AppName={#AppName}

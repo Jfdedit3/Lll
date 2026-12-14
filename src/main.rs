@@ -19,7 +19,7 @@ struct Message { user: bool, text: String }
 struct Chat { title: String, messages: Vec<Message> }
 #[derive(Default, Serialize, Deserialize)]
 struct Store { chats: Vec<Chat>, model: String, #[serde(default)] provider: Provider, #[serde(default)] custom_base: String }
-enum Event { Models(backend::Result<Vec<String>>), Reply(usize, backend::Result<String>), Build(backend::Result<String>) }
+enum Event { Models(backend::Result<api::ModelCatalog>), Reply(usize, backend::Result<String>), Build(backend::Result<String>) }
 #[derive(PartialEq, Clone, Copy)]
 enum Page { Chat, Models, Prompts, Documents, Workspace, Settings, Providers, Build }
 
@@ -30,6 +30,7 @@ struct Studio {
     cancel: Arc<AtomicBool>, sidebar: bool,
     api_key: String, custom_draft: String, manual_model: String, model_search: String,
     workspace: build::Workspace,
+    unverified_models: Vec<String>, catalog_note: String,
 }
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -56,7 +57,7 @@ impl Studio {
         let mut app = Self { store, selected, page: Page::Chat, models: vec![], draft: String::new(),
             search: String::new(), status: String::new(), busy: false, loading: false, doc: None, tx, rx,
             cancel: Arc::new(AtomicBool::new(false)), sidebar: true,
-            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new(), workspace: build::Workspace::default() };
+            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new(), workspace: build::Workspace::default(), unverified_models: Vec::new(), catalog_note: String::new() };
         app.refresh(&cc.egui_ctx);
         app
     }
@@ -78,6 +79,7 @@ impl Studio {
     fn refresh(&mut self, ctx: &egui::Context) {
         if self.loading || self.busy { return; }
         self.loading = true;
+        self.model_search.clear();
         let tx = self.tx.clone(); let ctx = ctx.clone();
         let provider = self.store.provider; let custom = self.store.custom_base.clone();
         thread::spawn(move || { let _ = tx.send(Event::Models(api::models(provider, &custom))); ctx.request_repaint(); });
@@ -85,7 +87,7 @@ impl Studio {
     fn set_provider(&mut self, provider: Provider, ctx: &egui::Context) {
         if self.busy || self.loading || self.store.provider == provider { return; }
         self.store.provider = provider;
-        self.store.model.clear(); self.models.clear(); self.api_key.clear(); self.manual_model.clear();
+        self.store.model.clear(); self.models.clear(); self.unverified_models.clear(); self.catalog_note.clear(); self.api_key.clear(); self.manual_model.clear();
         self.model_search.clear(); self.status.clear(); self.save();
         if provider == Provider::OpenCode || provider.connected(&self.store.custom_base) { self.refresh(ctx); }
     }
@@ -138,14 +140,14 @@ impl Studio {
                     self.loading = false;
                     match r {
                         Ok(m) => {
-                            self.models = m;
+                            self.models = m.ids; self.unverified_models=m.unverified; self.catalog_note=m.note;
                             if !self.models.contains(&self.store.model) {
                                 if self.store.provider == Provider::OpenCode { self.store.model = self.models.first().cloned().unwrap_or_default(); }
                                 else { self.store.model.clear(); }
                             }
                             self.status.clear(); self.save();
                         }
-                        Err(e) => { self.models.clear(); self.status = e; }
+                        Err(e) => { self.models.clear(); self.unverified_models.clear(); self.catalog_note.clear(); self.status = e; }
                     }
                 }
                 Event::Build(r) => {
@@ -230,7 +232,7 @@ impl Studio {
                         ui.add(egui::TextEdit::singleline(&mut self.model_search).hint_text("Filtrer les modèles"));
                         egui::ScrollArea::vertical().max_height(320.).show(ui, |ui| {
                             for m in &self.models {
-                                if m.to_lowercase().contains(&self.model_search.to_lowercase()) { ui.selectable_value(&mut self.store.model, m.clone(), m); }
+                                if m.to_lowercase().contains(&self.model_search.to_lowercase()) { let label=if self.unverified_models.contains(m){format!("{m} • catalogue")}else{m.clone()}; ui.selectable_value(&mut self.store.model, m.clone(), label); }
                             }
                         });
                     });
@@ -384,7 +386,9 @@ impl eframe::App for Studio {
                 Page::Chat => self.chat(ui,ctx),
                 Page::Build => self.build_page(ui,ctx),
                 Page::Models => {
-                    ui.heading(format!("Modèles — {}", self.store.provider.name()));
+                    ui.heading(format!("Modèles — {} ({})", self.store.provider.name(),self.models.len()));
+                    if !self.catalog_note.is_empty(){ui.label(&self.catalog_note);}
+                    if !self.model_search.is_empty() && ui.button("Effacer le filtre").clicked(){self.model_search.clear();}
                     if self.store.provider == Provider::OpenCode { ui.label("Catalogue gratuit du client officiel."); }
                     else { ui.label("Les modèles de ce fournisseur peuvent être payants. Vérifiez les tarifs avant d'envoyer un message."); }
                     if ui.button("Gérer les fournisseurs").clicked() { self.page = Page::Providers; }
@@ -407,7 +411,8 @@ impl eframe::App for Studio {
                     egui::ScrollArea::vertical().max_height((ui.available_height()-100.).max(60.)).show(ui, |ui| {
                         for m in &self.models {
                             if !m.to_lowercase().contains(&self.model_search.to_lowercase()) {continue;}
-                            if ui.add_enabled(!self.busy,egui::Button::new(m).selected(self.store.model==*m)).clicked(){self.store.model=m.clone();}
+                            let label=if self.unverified_models.contains(m){format!("{m} • catalogue non vérifié")}else{m.clone()};
+                            if ui.add_enabled(!self.busy,egui::Button::new(label).selected(self.store.model==*m)).clicked(){self.store.model=m.clone();}
                         }
                     });
                     if !self.status.is_empty(){ui.label(&self.status);}
@@ -436,7 +441,7 @@ impl eframe::App for Studio {
                             if ui.add_enabled(!self.busy && !self.loading,egui::Button::new("Enregistrer l'URL")).clicked() {
                                 match Provider::Custom.base(&self.custom_draft) {
                                     Ok(base) => {
-                                        self.store.custom_base=base; self.api_key.clear(); self.models.clear();
+                                        self.store.custom_base=base; self.api_key.clear(); self.models.clear(); self.unverified_models.clear(); self.catalog_note.clear();
                                         self.store.model.clear(); self.manual_model.clear(); self.status.clear(); self.save();
                                         if provider.connected(&self.store.custom_base) {self.refresh(ctx);}
                                     }
@@ -451,13 +456,13 @@ impl eframe::App for Studio {
                         ui.horizontal(|ui| {
                             if ui.add_enabled(!self.busy && !self.loading && !self.api_key.trim().is_empty(),egui::Button::new("Enregistrer et charger les modèles")).clicked() {
                                 match provider.save_key(&self.store.custom_base, &self.api_key) {
-                                    Ok(())=>{self.api_key.clear(); self.models.clear(); self.store.model.clear(); self.save(); self.refresh(ctx);}
+                                    Ok(())=>{self.api_key.clear(); self.models.clear(); self.unverified_models.clear(); self.catalog_note.clear(); self.unverified_models.clear(); self.catalog_note.clear(); self.store.model.clear(); self.save(); self.refresh(ctx);}
                                     Err(e)=>self.status=e,
                                 }
                             }
                             if ui.add_enabled(!self.busy && !self.loading,egui::Button::new("Déconnecter / supprimer la clé")).clicked() {
                                 match provider.delete_key(&self.store.custom_base) {
-                                    Ok(())=>{self.api_key.clear(); self.models.clear(); self.store.model.clear(); self.status="Clé supprimée du Gestionnaire d'identifiants.".into(); self.save();}
+                                    Ok(())=>{self.api_key.clear(); self.models.clear(); self.unverified_models.clear(); self.catalog_note.clear(); self.unverified_models.clear(); self.catalog_note.clear(); self.store.model.clear(); self.status="Clé supprimée du Gestionnaire d'identifiants.".into(); self.save();}
                                     Err(e)=>self.status=e,
                                 }
                             }
@@ -487,7 +492,7 @@ impl eframe::App for Studio {
                 }
                 Page::Settings => {
                     ui.heading("Paramètres");
-                    ui.label("Open Chat Studio 0.3.0 — Windows x64");
+                    ui.label("Open Chat Studio 0.3.1 — Windows x64");
                     ui.label("Moteurs : OpenCode CLI officiel et API HTTPS des fournisseurs sélectionnés. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}
