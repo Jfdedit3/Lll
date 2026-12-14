@@ -5,15 +5,15 @@ use std::{sync::atomic::{AtomicBool, Ordering}, time::Duration};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provider {
-    #[default] OpenCode, OpenRouter, OpenAI, Xai, Gemini, DeepSeek, Groq, Mistral, Custom,
+    #[default] OpenCode, OpenRouter, OpenAI, Xai, Gemini, DeepSeek, Groq, Mistral, Ollama, Custom,
 }
 impl Provider {
-    pub const ALL: [Self; 9] = [Self::OpenCode, Self::OpenRouter, Self::OpenAI, Self::Xai, Self::Gemini, Self::DeepSeek, Self::Groq, Self::Mistral, Self::Custom];
+    pub const ALL: [Self; 10] = [Self::OpenCode, Self::OpenRouter, Self::OpenAI, Self::Xai, Self::Gemini, Self::DeepSeek, Self::Groq, Self::Mistral, Self::Ollama, Self::Custom];
     pub fn name(self) -> &'static str {
         match self {
             Self::OpenCode => "OpenCode (gratuit)", Self::OpenRouter => "OpenRouter", Self::OpenAI => "OpenAI",
             Self::Xai => "xAI (Grok)", Self::Gemini => "Google Gemini", Self::DeepSeek => "DeepSeek",
-            Self::Groq => "Groq", Self::Mistral => "Mistral AI", Self::Custom => "API personnalisée",
+            Self::Groq => "Groq", Self::Mistral => "Mistral AI", Self::Ollama => "Ollama (local)", Self::Custom => "API personnalisée",
         }
     }
     fn catalog_id(self) -> Option<&'static str> {
@@ -34,19 +34,34 @@ impl Provider {
             Self::DeepSeek => "https://api.deepseek.com/v1",
             Self::Groq => "https://api.groq.com/openai/v1",
             Self::Mistral => "https://api.mistral.ai/v1",
+            Self::Ollama => "http://127.0.0.1:11434",
             Self::Custom => custom.trim(),
         };
-        let url = reqwest::Url::parse(raw).map_err(|_| "URL API invalide.")?;
-        if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
-            return Err("Utilisez une URL HTTPS sans identifiants, paramètres ni fragment.".into());
+        let mut url = reqwest::Url::parse(raw).map_err(|_| "URL API invalide.")?;
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if (url.scheme() != "https" && !(url.scheme()=="http" && local && matches!(self,Self::Custom|Self::Ollama))) || url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+            return Err("HTTPS obligatoire pour les API distantes. HTTP autorisé uniquement sur localhost, 127.0.0.1 ou [::1], sans identifiants ni paramètres.".into());
+        }
+        if url.scheme()=="http" && url.host_str()==Some("localhost") {
+            url.set_host(Some("127.0.0.1")).map_err(|_|"Adresse locale invalide.")?;
+        }
+        if self==Self::Custom && local && url.scheme()=="http" && url.port_or_known_default()==Some(11434) && url.path()=="/" {
+            url.set_path("/v1");
         }
         Ok(url.as_str().trim_end_matches('/').to_owned())
+    }
+    pub fn local_without_key(self, custom:&str)->bool {
+        self==Self::Ollama || (self==Self::Custom && self.base(custom).is_ok_and(|base|base.starts_with("http://")))
+    }
+    fn auth(self,custom:&str)->backend::Result<Option<String>>{
+        if self.local_without_key(custom){Ok(None)}else{self.key(custom).map(Some)}
     }
     fn entry(self, custom: &str) -> backend::Result<keyring::Entry> {
         let base = self.base(custom)?;
         keyring::Entry::new("OpenChatStudio", &format!("{self:?}:{base}")).map_err(|_| "Gestionnaire d’identifiants Windows indisponible.".into())
     }
     pub fn save_key(self, custom: &str, key: &str) -> backend::Result<()> {
+        if self.local_without_key(custom){return Err("Aucune clé nécessaire pour cette connexion locale HTTP.".into());}
         let key = key.trim();
         if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("Clé API vide ou invalide.".into());
@@ -62,11 +77,13 @@ impl Provider {
     fn key(self, custom: &str) -> backend::Result<String> {
         self.entry(custom)?.get_password().map_err(|_| format!("Connectez {} dans Fournisseurs avec votre clé API.", self.name()))
     }
-    pub fn connected(self, custom: &str) -> bool { self.key(custom).is_ok() }
+    pub fn connected(self, custom: &str) -> bool { self.base(custom).is_ok() && self.auth(custom).is_ok() }
 }
-fn client() -> backend::Result<reqwest::Client> {
-    reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180))
-        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Impossible d'initialiser HTTPS.".into())
+fn client(local:bool) -> backend::Result<reqwest::Client> {
+    let builder=reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder=if local {builder.no_proxy()}else{builder};
+    builder.build().map_err(|_| "Impossible d'initialiser la connexion API.".into())
 }
 fn runtime() -> backend::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Impossible d'initialiser le moteur réseau.".into())
@@ -161,20 +178,32 @@ async fn fetch_catalog(http: &reqwest::Client, url: &str, key: Option<&str>) -> 
     let r=req.send().await.map_err(|_|"Impossible de joindre le catalogue API (réseau ou délai dépassé).")?;
     response(r, None).await
 }
+fn parse_ollama_models(data:&Value)->backend::Result<Vec<String>>{
+    let arr=data.get("models").and_then(Value::as_array).ok_or("Catalogue Ollama invalide.")?;
+    let mut ids:Vec<String>=arr.iter().filter_map(|m|m.get("name").and_then(Value::as_str).or_else(||m.get("model").and_then(Value::as_str)))
+        .filter(|id|valid_id(id)&&text_model(id,&Value::Null)).map(str::to_owned).collect();
+    ids.sort();ids.dedup();Ok(ids)
+}
 pub fn models(provider: Provider, custom: &str) -> backend::Result<ModelCatalog> {
     if provider == Provider::OpenCode {
         return Ok(ModelCatalog{ids:backend::models()?,..Default::default()});
     }
     let base = provider.base(custom)?;
-    let key = provider.key(custom)?;
+    let key = provider.auth(custom)?;
     runtime()?.block_on(async {
-        let http=client()?;
+        let http=client(provider.local_without_key(custom))?;
+        if provider==Provider::Ollama {
+            let data=fetch_catalog(&http,&format!("{base}/api/tags"),None).await.map_err(|e|format!("Ollama local indisponible : {e} Vérifiez que Ollama est lancé (ollama list)."))?;
+            let ids=parse_ollama_models(&data)?;
+            let note=if ids.is_empty(){"Aucun modèle détecté. Installez un modèle avec ollama pull, puis actualisez.".into()}else{format!("{} modèles détectés par le serveur Ollama local.",ids.len())};
+            return Ok(ModelCatalog{ids,unverified:vec![],note});
+        }
         let ordinary=async {
-            parse_models(&fetch_catalog(&http,&format!("{base}/models"),Some(&key)).await?)
+            parse_models(&fetch_catalog(&http,&format!("{base}/models"),key.as_deref()).await?)
         };
         let detailed=async {
             if provider==Provider::Xai {
-                parse_models(&fetch_catalog(&http,&format!("{base}/language-models"),Some(&key)).await?)
+                parse_models(&fetch_catalog(&http,&format!("{base}/language-models"),key.as_deref()).await?)
             } else {Ok(Vec::new())}
         };
         // Public metadata only; no provider credentials are sent to Models.dev.
@@ -204,7 +233,9 @@ fn uses_responses(provider: Provider, model: &str) -> bool {
 }
 fn request_body(provider: Provider, model: &str, messages: &[Message]) -> (&'static str, Value) {
     let input = messages.iter().map(|m| json!({"role": if m.user {"user"} else {"assistant"}, "content": m.text})).collect::<Vec<_>>();
-    if uses_responses(provider,model) {
+    if provider==Provider::Ollama {
+        ("api/chat",json!({"model":model,"messages":input,"stream":false}))
+    } else if uses_responses(provider,model) {
         ("responses",json!({"model":model,"input":input,"stream":false,"store":false,"reasoning":{"effort":"low"}}))
     } else {
         ("chat/completions",json!({"model":model,"messages":input,"stream":false}))
@@ -237,19 +268,28 @@ fn extract_reply(data: &Value, responses: bool) -> backend::Result<String> {
     data.get("output_text").and_then(Value::as_str).filter(|s|!s.trim().is_empty()).map(str::to_owned)
         .ok_or_else(||"Responses API : aucun texte final de l'assistant.".into())
 }
+fn extract_ollama(data:&Value)->backend::Result<String>{
+    if data.get("done").and_then(Value::as_bool)!=Some(true)||data.get("done_reason").and_then(Value::as_str)==Some("length"){
+        return Err("Réponse Ollama incomplète. Aucun code partiel ne sera appliqué.".into());
+    }
+    data.pointer("/message/content").and_then(Value::as_str).filter(|s|!s.trim().is_empty()).map(str::to_owned)
+        .ok_or_else(||"Ollama n'a pas renvoyé de texte final. Vérifiez le modèle sélectionné.".into())
+}
 pub fn reply(provider: Provider, custom: &str, model: &str, messages: &[Message], cancel: &AtomicBool) -> backend::Result<String> {
     let base = provider.base(custom)?;
-    let key = provider.key(custom)?;
+    let key = provider.auth(custom)?;
     let (endpoint,body)=request_body(provider,model,messages);
+    let local=provider.local_without_key(custom);
     runtime()?.block_on(async {
-        let http = client()?;
+        let http = client(local)?;
         let request = async {
-            let r = http.post(format!("{base}/{endpoint}")).bearer_auth(&key).json(&body)
-                .timeout(Duration::from_secs(if endpoint=="responses"{300}else{180})).send().await
-                .map_err(|_|format!("Impossible de joindre le fournisseur via /{endpoint} (réseau ou délai dépassé)."))?;
-            let data = response(r,if provider==Provider::Custom{None}else{Some(key.as_str())}).await
+            let mut req=http.post(format!("{base}/{endpoint}")).json(&body)
+                .timeout(Duration::from_secs(if local{600}else if endpoint=="responses"{300}else{180}));
+            if let Some(key)=&key{req=req.bearer_auth(key);}
+            let r=req.send().await.map_err(|_|format!("Impossible de joindre le fournisseur via /{endpoint} (réseau ou délai dépassé)."))?;
+            let data = response(r,if provider==Provider::Custom{None}else{key.as_deref()}).await
                 .map_err(|e|format!("/{endpoint} — {e}"))?;
-            extract_reply(&data,endpoint=="responses")
+            if provider==Provider::Ollama{extract_ollama(&data)}else{extract_reply(&data,endpoint=="responses")}
         };
         tokio::select! {
             result = request => result,
@@ -279,6 +319,22 @@ mod tests {
     }
     #[test] fn diagnostic_redacts_key() {
         assert_eq!(diagnostic(&json!({"error":{"message":"bad key test-secret"}}),Some("test-secret")).unwrap(),"bad key [clé masquée]");
+    }
+    #[test] fn ollama_urls_and_auth() {
+        assert_eq!(Provider::Ollama.base("").unwrap(),"http://127.0.0.1:11434");
+        assert_eq!(Provider::Custom.base("http://localhost:11434").unwrap(),"http://127.0.0.1:11434/v1");
+        assert_eq!(Provider::Custom.base("http://[::1]:11434/v1").unwrap(),"http://[::1]:11434/v1");
+        assert!(Provider::Custom.base("http://192.168.1.1:11434/v1").is_err());
+        assert!(Provider::Custom.base("http://localhost.evil.test:11434").is_err());
+        assert!(Provider::Ollama.auth("").unwrap().is_none());
+        assert!(Provider::Custom.auth("http://localhost:11434").unwrap().is_none());
+    }
+    #[test] fn ollama_models_and_reply(){
+        assert_eq!(parse_ollama_models(&json!({"models":[{"name":"qwen:7b"},{"model":"gemma:latest"}]})).unwrap(),vec!["gemma:latest","qwen:7b"]);
+        assert!(parse_ollama_models(&json!({"models":[]})).unwrap().is_empty());
+        assert_eq!(request_body(Provider::Ollama,"qwen:7b",&[]).0,"api/chat");
+        assert_eq!(extract_ollama(&json!({"done":true,"message":{"content":"Salut"}})).unwrap(),"Salut");
+        assert!(extract_ollama(&json!({"done":false,"message":{"content":"partial"}})).is_err());
     }
     #[test] fn official_urls() {
         assert_eq!(Provider::OpenAI.base("").unwrap(), "https://api.openai.com/v1");

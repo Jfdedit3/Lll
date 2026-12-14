@@ -195,7 +195,7 @@ impl Studio {
                         Ok(m) => {
                             self.models = m.ids; self.unverified_models=m.unverified; self.catalog_note=m.note;
                             if !self.models.contains(&self.store.model) {
-                                if self.store.provider == Provider::OpenCode { self.store.model = self.models.first().cloned().unwrap_or_default(); }
+                                if matches!(self.store.provider,Provider::OpenCode|Provider::Ollama) { self.store.model = self.models.first().cloned().unwrap_or_default(); }
                                 else { self.store.model.clear(); }
                             }
                             self.status.clear(); self.save();
@@ -516,7 +516,7 @@ impl Studio {
                     if ui.button("Changer de modèle").clicked() { self.page = Page::Models; }
                 });
             }
-            if self.store.provider != Provider::OpenCode { ui.label(RichText::new("API externe : facturation possible. Le contexte de ce chat est envoyé au fournisseur sélectionné.").color(MUTED)); }
+            if self.store.provider.local_without_key(&self.store.custom_base) {ui.label(RichText::new("Serveur local · les modèles cloud peuvent transmettre les données à distance.").color(MUTED));} else if self.store.provider != Provider::OpenCode { ui.label(RichText::new("API externe : facturation possible. Le contexte de ce chat est envoyé au fournisseur sélectionné.").color(MUTED)); }
             ui.vertical_centered(|ui| {
             ui.set_max_width(850.);
             Frame::new().fill(SURFACE).stroke(egui::Stroke::new(1.,Color32::from_rgb(55,55,57))).corner_radius(CornerRadius::same(24)).inner_margin(Margin::same(8)).show(ui, |ui| {
@@ -563,7 +563,7 @@ impl eframe::App for Studio {
                     if !self.catalog_note.is_empty(){ui.label(&self.catalog_note);}
                     if !self.model_search.is_empty() && ui.button("Effacer le filtre").clicked(){self.model_search.clear();}
                     if self.store.provider == Provider::OpenCode { ui.label("Catalogue gratuit du client officiel."); }
-                    else { ui.label("Les modèles de ce fournisseur peuvent être payants. Vérifiez les tarifs avant d'envoyer un message."); }
+                    else if self.store.provider.local_without_key(&self.store.custom_base) {ui.label("Catalogue du serveur local. Les modèles cloud peuvent utiliser un service distant.");} else { ui.label("Les modèles de ce fournisseur peuvent être payants. Vérifiez les tarifs avant d'envoyer un message."); }
                     if ui.button("Gérer les fournisseurs").clicked() { self.page = Page::Providers; }
                     if ui.button("Retour à la conversation").clicked() { self.page = Page::Chat; }
                     if ui.add_enabled(!self.busy&&!self.loading,egui::Button::new("Actualiser le catalogue")).clicked(){self.refresh(ctx);}
@@ -607,9 +607,14 @@ impl eframe::App for Studio {
                         if ui.button("Connexion OpenCode (terminal)").clicked() {
                             self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez le catalogue.".into());
                         }
+                    } else if self.store.provider == Provider::Ollama {
+                        ui.label("Ollama local — aucune clé API requise.");
+                        ui.label("API : http://127.0.0.1:11434");
+                        ui.label("Démarrez Ollama, puis actualisez le catalogue. Les modèles installés sont récupérés automatiquement.");
+                        ui.label("Les modèles cloud d'Ollama peuvent envoyer des données à un service distant.");
                     } else {
                         if self.store.provider == Provider::Custom {
-                            ui.label("URL de base HTTPS compatible OpenAI (avec /v1 si nécessaire)");
+                            ui.label("URL API compatible OpenAI (HTTPS distant ou HTTP local, avec /v1 si nécessaire)");
                             ui.add_enabled(!self.busy && !self.loading,egui::TextEdit::singleline(&mut self.custom_draft).hint_text("https://api.exemple.com/v1").desired_width(420.));
                             if ui.add_enabled(!self.busy && !self.loading,egui::Button::new("Enregistrer l'URL")).clicked() {
                                 match Provider::Custom.base(&self.custom_draft) {
@@ -623,6 +628,10 @@ impl eframe::App for Studio {
                             }
                         }
                         if let Ok(base) = provider.base(&self.store.custom_base) {ui.label(format!("API : {base}"));}
+                        if provider.local_without_key(&self.store.custom_base){
+                            ui.label("Connexion locale HTTP sans clé API. Aucun proxy ni redirection.");
+                            ui.label("Pour Ollama, utilisez de préférence le fournisseur Ollama dédié.");
+                        }else{
                         ui.label(if provider.connected(&self.store.custom_base) {"Clé enregistrée (validité à vérifier)"} else {"Aucune clé enregistrée"});
                         ui.label("Clé API personnelle");
                         ui.add_enabled(!self.busy && !self.loading,egui::TextEdit::singleline(&mut self.api_key).password(true).hint_text("Coller la clé API").desired_width(420.));
@@ -640,6 +649,7 @@ impl eframe::App for Studio {
                                 }
                             }
                         });
+                        }
                     }
                     if ui.add_enabled(!self.busy && !self.loading,egui::Button::new("Actualiser le catalogue")).clicked(){self.refresh(ctx);}
                     if self.loading {ui.spinner();}
@@ -672,7 +682,7 @@ impl eframe::App for Studio {
                     if ui.add_enabled(!self.update_checking&&!self.update_downloading,egui::Button::new("Rechercher les mises à jour")).clicked(){self.check_update(ctx);}
                     self.update_controls(ui,ctx);
                     ui.separator();
-                    ui.label("Open Chat Studio 0.4.2 — Windows x64");
+                    ui.label("Open Chat Studio 0.4.3 — Windows x64");
                     ui.label("Moteurs : OpenCode CLI officiel et API HTTPS des fournisseurs sélectionnés. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}
