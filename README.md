@@ -1,3 +1,17 @@
 # Open Chat Studio
 
-Application de chat Windows native en Rust. Interface sombre inspirée de la maquette, avec OpenCode CLI officiel pour les modèles gratuits.
+Application Windows 10/11 x64 native en Rust (egui/eframe), sans navigateur ni WebView. Interface sombre inspirée de la maquette.
+
+## Installation
+Télécharger OpenChatStudio-Setup-x64.exe dans Releases ou dans les artefacts du workflow Windows installer. Le programme installe l'application et le CLI OpenCode V2 officiel, avec raccourcis et désinstallation. Installateur non signé : Windows peut afficher SmartScreen.
+
+## Fonctionnement
+- Catalogue actualisé via la commande officielle opencode models. Seuls les IDs opencode/ ou opencode-go/ explicitement suffixés -free sont proposés. Les modèles gratuits sans ce suffixe ne sont pas inclus par prudence.
+- Envoi des conversations via opencode run en mode standalone et un agent conversationnel sans permissions d'outils. Pas de contournement des restrictions de l'API, pas de clé intégrée, pas de fallback vers un modèle payant. Une connexion OpenCode peut être nécessaire : ouvrir Paramètres > Connexion OpenCode, puis actualiser le catalogue.
+- Historique local, recherche, nouveau chat, prompts prédéfinis, import de texte et code, copie, arrêt de requête. Les prompts et documents sont envoyés au service OpenCode. L'historique de l'application est en clair dans %LOCALAPPDATA%/OpenChatStudio/history.json; les sessions archivées du CLI peuvent aussi rester sur le PC.
+- Réponses affichées à la fin de la requête (pas encore de streaming). Pas de PDF, images, microphone ni Markdown enrichi dans cette version. Les modèles et quotas gratuits sont déterminés par OpenCode.
+
+## Build
+Sur Windows x64 : cargo test puis cargo build --release. Placer le CLI V2 officiel opencode.exe à côté de l'exécutable pour lancer l'application. GitHub Actions télécharge le CLI officiel et assemble l'installateur avec Inno Setup; le premier build réussi publie une préversion v0.1.0. Les builds suivants restent disponibles dans Actions.
+
+Documentation OpenCode : https://opencode.ai/docs/cli/commands/ et https://opencode.ai/docs/models/.
