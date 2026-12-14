@@ -1,5 +1,5 @@
 #define AppName "Open Chat Studio"
-#define AppVersion "0.4.1"
+#define AppVersion "0.4.2"
 [Setup]
 AppId={{8E346EAF-DA19-4F29-982D-4D7771C8C811}
 AppName={#AppName}
@@ -14,6 +14,8 @@ OutputDir=..\dist
 OutputBaseFilename=OpenChatStudio-Setup-x64
 Compression=lzma2
 SolidCompression=yes
+CloseApplications=yes
+RestartApplications=no
 WizardStyle=modern
 UninstallDisplayIcon={app}\open-chat-studio.exe
 [Languages]

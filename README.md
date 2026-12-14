@@ -23,6 +23,9 @@ Sélecteur de modèles dans une fenêtre indépendante, liste virtualisée, rech
 ## Découverte des modèles
 Les fournisseurs externes chargent leur catalogue API, y compris les alias. xAI interroge aussi /v1/language-models. Les fournisseurs connus complètent le résultat avec le catalogue public Models.dev, sans transmettre la clé API à ce site. Les modèles publics absents du résultat authentifié sont marqués « catalogue non vérifié » : leur disponibilité réelle et leur compatibilité Chat Completions dépendent de la clé et du fournisseur. Les alias peuvent désigner un seul modèle sous plusieurs noms. Le nombre d'identifiants API et de références non vérifiées est affiché. Actualiser réinitialise le filtre de recherche. OpenCode reste limité à son catalogue gratuit existant.
 
+## Mises à jour
+À partir de v0.4.2, l'application vérifie les Releases publiques de Jfdedit3/Lll au démarrage (désactivable dans Paramètres). Les préversions numériques sont incluses. Une version plus récente est proposée via une bannière et peut être téléchargée directement. L'installateur doit correspondre à la taille et à la somme SHA-256 publiée par GitHub ou dans SHA256.txt ; une seconde vérification est réalisée avant lancement. L'installation nécessite une confirmation et ferme l'application. L'historique Chat et les identifiants Windows restent en place, mais la session Build en mémoire est perdue. L'installateur reste non signé : SHA-256 vérifie l'intégrité, pas une signature Authenticode indépendante. Les versions antérieures à v0.4.2 doivent être mises à jour manuellement une dernière fois.
+
 ## Compatibilité xAI
 Les modèles xAI dont l'identifiant contient multi-agent utilisent directement /v1/responses avec store=false, sans outils serveur activés et sans fallback automatique. Les autres fournisseurs et modèles conservent leur protocole existant. Les réponses incomplètes sont refusées. Les erreurs HTTP 400 des fournisseurs connus affichent un diagnostic JSON borné avec la clé courante masquée. Build permet de réessayer la dernière demande sans la dupliquer, après confirmation.
 
@@ -30,6 +33,6 @@ Les modèles xAI dont l'identifiant contient multi-agent utilisent directement /
 Une erreur de quota vient d'OpenCode. L'application la traduit et propose de choisir un autre modèle gratuit puis de réessayer le dernier message, sans le dupliquer. Plusieurs modèles peuvent partager le même quota. Aucun contournement ni basculement automatique vers un modèle payant.
 
 ## Build
-Sur Windows x64 : cargo test puis cargo build --release. Placer le CLI V2 officiel opencode.exe à côté de l'exécutable pour lancer l'application. GitHub Actions télécharge le CLI officiel et assemble l'installateur avec Inno Setup; le premier build réussi publie une préversion v0.4.1. Les builds suivants restent disponibles dans Actions.
+Sur Windows x64 : cargo test puis cargo build --release. Placer le CLI V2 officiel opencode.exe à côté de l'exécutable pour lancer l'application. GitHub Actions télécharge le CLI officiel et assemble l'installateur avec Inno Setup; le premier build réussi publie une préversion v0.4.2. Les builds suivants restent disponibles dans Actions.
 
 Documentation OpenCode : https://opencode.ai/docs/cli/commands/ et https://opencode.ai/docs/models/.

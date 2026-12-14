@@ -38,7 +38,7 @@ jobs:
           if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc installer/setup.iss
           if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
-          Get-FileHash dist/OpenChatStudio-Setup-x64.exe -Algorithm SHA256 | Format-List | Out-File dist/SHA256.txt
+          (Get-FileHash dist/OpenChatStudio-Setup-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii dist/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
           name: OpenChatStudio-Windows-x64
@@ -50,8 +50,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release view v0.4.1 2>$null
+          gh release view v0.4.2 2>$null
           if ($LASTEXITCODE -ne 0) {
-            gh release create v0.4.1 dist/OpenChatStudio-Setup-x64.exe dist/SHA256.txt --target $env:GITHUB_SHA --prerelease --title "Open Chat Studio 0.4.1" --notes "Windows x64 native preview. xAI multi-agent Responses API, bounded API diagnostics and Build retry. Includes official OpenCode CLI. Unsigned installer."
+            gh release create v0.4.2 dist/OpenChatStudio-Setup-x64.exe dist/SHA256.txt --target $env:GITHUB_SHA --prerelease --title "Open Chat Studio 0.4.2" --notes "Windows x64 native preview. xAI multi-agent fix plus integrated GitHub update checker and verified installer downloads. Includes official OpenCode CLI. Unsigned installer."
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
           }

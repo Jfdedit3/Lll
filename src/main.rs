@@ -4,6 +4,7 @@ mod backend;
 mod api;
 mod build;
 mod agent;
+mod updater;
 use api::Provider;
 use eframe::egui::{self, Color32, RichText, Vec2, Frame, Margin, CornerRadius};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,8 @@ struct Message { user: bool, text: String }
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct Chat { title: String, messages: Vec<Message> }
 #[derive(Default, Serialize, Deserialize)]
-struct Store { chats: Vec<Chat>, model: String, #[serde(default)] provider: Provider, #[serde(default)] custom_base: String }
-enum Event { Models(backend::Result<api::ModelCatalog>), Reply(usize, backend::Result<String>), Build(backend::Result<String>) }
+struct Store { chats: Vec<Chat>, model: String, #[serde(default)] provider: Provider, #[serde(default)] custom_base: String, #[serde(default)] auto_update: Option<bool> }
+enum Event { Models(backend::Result<api::ModelCatalog>), Reply(usize, backend::Result<String>), Build(backend::Result<String>), UpdateCheck(backend::Result<Option<updater::Update>>), UpdateDownload(backend::Result<std::path::PathBuf>) }
 #[derive(PartialEq, Clone, Copy)]
 enum Page { Chat, Models, Prompts, Documents, Workspace, Settings, Providers, Build }
 
@@ -33,6 +34,7 @@ struct Studio {
     workspace: agent::Session,
     unverified_models: Vec<String>, catalog_note: String,
     picker_open: bool, picker_search: String, picker_free: bool, picker_verified: bool,
+    update: Option<updater::Update>, update_path: Option<std::path::PathBuf>, update_checking: bool, update_downloading: bool, update_notice: String,
 }
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -63,8 +65,9 @@ impl Studio {
         let mut app = Self { store, selected, page: Page::Chat, models: vec![], draft: String::new(),
             search: String::new(), status: String::new(), busy: false, loading: false, doc: None, tx, rx,
             cancel: Arc::new(AtomicBool::new(false)), sidebar: true,
-            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new(), workspace: agent::Session::default(), unverified_models: Vec::new(), catalog_note: String::new(), picker_open: false, picker_search: String::new(), picker_free: false, picker_verified: false };
+            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new(), workspace: agent::Session::default(), unverified_models: Vec::new(), catalog_note: String::new(), picker_open: false, picker_search: String::new(), picker_free: false, picker_verified: false, update:None, update_path:None, update_checking:false, update_downloading:false, update_notice:String::new() };
         app.refresh(&cc.egui_ctx);
+        if app.store.auto_update.unwrap_or(true){app.check_update(&cc.egui_ctx);}
         app
     }
     fn save(&mut self) {
@@ -140,9 +143,52 @@ impl Studio {
             let _ = tx.send(Event::Reply(idx, result)); ctx.request_repaint();
         });
     }
+    fn check_update(&mut self,ctx:&egui::Context){
+        if self.update_checking||self.update_downloading{return;}
+        self.update_checking=true;self.update_notice="Recherche des mises à jour…".into();
+        let tx=self.tx.clone();let ctx=ctx.clone();
+        thread::spawn(move||{let _=tx.send(Event::UpdateCheck(updater::check()));ctx.request_repaint();});
+    }
+    fn update_controls(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        if let Some(update)=self.update.clone(){
+            ui.horizontal_wrapped(|ui|{
+                ui.label(RichText::new(format!("Mise à jour {} disponible",update.tag)).strong());
+                if self.update_downloading{ui.spinner();ui.label("Téléchargement et vérification SHA-256…");}
+                else if let Some(path)=self.update_path.clone(){
+                    if ui.add_enabled(!self.busy&&!self.loading,egui::Button::new("Installer et fermer")).clicked(){
+                        let yes=rfd::MessageDialog::new().set_title("Installer la mise à jour").set_description("Fermer Open Chat Studio et lancer l'installation ? L'historique Chat est conservé. La session Build et ses propositions non enregistrées seront perdues. L'installateur n'est pas signé.").set_buttons(rfd::MessageButtons::YesNo).show();
+                        if yes==rfd::MessageDialogResult::Yes{
+                            self.save();
+                            match updater::launch(&path,&update){Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),Err(e)=>self.update_notice=e}
+                        }
+                    }
+                }else if ui.button("Télécharger la mise à jour").clicked(){
+                    self.update_downloading=true;self.update_notice.clear();
+                    let tx=self.tx.clone();let ctx=ctx.clone();
+                    thread::spawn(move||{let _=tx.send(Event::UpdateDownload(updater::download(&update)));ctx.request_repaint();});
+                }
+            });
+        }
+        if !self.update_notice.is_empty(){ui.label(RichText::new(&self.update_notice).size(12.).color(MUTED));}
+    }
     fn poll(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::UpdateCheck(r)=>{
+                    self.update_checking=false;
+                    match r{
+                        Ok(Some(u))=>{
+                            if self.update.as_ref().map(|old|&old.tag)!=Some(&u.tag){self.update_path=None;}
+                            self.update=Some(u);self.update_notice.clear();
+                        }
+                        Ok(None)=>{self.update=None;self.update_path=None;self.update_notice="Aucune version plus récente disponible.".into();}
+                        Err(e)=>self.update_notice=e
+                    }
+                }
+                Event::UpdateDownload(r)=>{
+                    self.update_downloading=false;
+                    match r{Ok(path)=>{self.update_path=Some(path);self.update_notice="Téléchargement vérifié. Installation prête.".into();},Err(e)=>self.update_notice=e}
+                }
                 Event::Models(r) => {
                     self.loading = false;
                     match r {
@@ -505,6 +551,9 @@ impl Studio {
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll(); self.side(ctx); self.header(ctx);
+        if self.update.is_some() && self.page!=Page::Settings {
+            egui::TopBottomPanel::top("update_banner").frame(Frame::new().fill(SURFACE).inner_margin(Margin::same(9))).show(ctx,|ui|self.update_controls(ui,ctx));
+        }
         egui::CentralPanel::default().frame(Frame::new().fill(BG).inner_margin(Margin::same(20))).show(ctx, |ui| {
             match self.page {
                 Page::Chat => self.chat(ui,ctx),
@@ -616,7 +665,14 @@ impl eframe::App for Studio {
                 }
                 Page::Settings => {
                     ui.heading("Paramètres");
-                    ui.label("Open Chat Studio 0.4.1 — Windows x64");
+                    ui.separator();
+                    ui.label(RichText::new("Mises à jour").strong());
+                    let mut enabled=self.store.auto_update.unwrap_or(true);
+                    if ui.checkbox(&mut enabled,"Vérifier automatiquement au démarrage").changed(){self.store.auto_update=Some(enabled);self.save();}
+                    if ui.add_enabled(!self.update_checking&&!self.update_downloading,egui::Button::new("Rechercher les mises à jour")).clicked(){self.check_update(ctx);}
+                    self.update_controls(ui,ctx);
+                    ui.separator();
+                    ui.label("Open Chat Studio 0.4.2 — Windows x64");
                     ui.label("Moteurs : OpenCode CLI officiel et API HTTPS des fournisseurs sélectionnés. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}

@@ -1,6 +1,6 @@
 [package]
 name = "open-chat-studio"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Native Windows chat frontend for OpenCode"
 
@@ -12,6 +12,7 @@ rfd = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
 keyring = { version = "3.6", features = ["windows-native"] }
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 2
