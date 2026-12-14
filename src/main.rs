@@ -86,7 +86,24 @@ impl Studio {
         if transcript.encode_utf16().count() > 11000 { self.status = "Contexte trop long. Réduisez le texte ou ouvrez un nouveau chat.".into(); return; }
         if chat.title.is_empty() { chat.title = text.chars().take(42).collect(); }
         chat.messages.push(Message { user: true, text: full });
-        self.draft.clear(); self.doc = None; self.status.clear(); self.busy = true; self.save();
+        self.draft.clear(); self.doc = None;
+        self.start_reply(ctx, transcript);
+    }
+    fn retry(&mut self, ctx: &egui::Context) {
+        if self.busy || self.loading { return; }
+        if !self.models.contains(&self.store.model) {
+            self.status = "Sélectionnez un modèle gratuit disponible.".into(); return;
+        }
+        let chat = &self.store.chats[self.selected];
+        if !chat.messages.last().is_some_and(|m| m.user) { return; }
+        let transcript = chat.messages.iter().map(|m| format!("{}: {}", if m.user {"User"} else {"Assistant"}, m.text)).collect::<Vec<_>>().join("\n\n");
+        if transcript.encode_utf16().count() > 11000 {
+            self.status = "Contexte trop long. Ouvrez un nouveau chat.".into(); return;
+        }
+        self.start_reply(ctx, transcript);
+    }
+    fn start_reply(&mut self, ctx: &egui::Context, transcript: String) {
+        self.status.clear(); self.busy = true; self.save();
         self.cancel = Arc::new(AtomicBool::new(false));
         let cancel = self.cancel.clone(); let tx = self.tx.clone(); let ctx = ctx.clone();
         let model = self.store.model.clone(); let idx = self.selected;
@@ -194,6 +211,12 @@ impl Studio {
                 if ui.button("Retirer le document").clicked(){self.doc=None;}
             }
             if !self.status.is_empty(){ui.label(RichText::new(&self.status).color(Color32::LIGHT_RED));}
+            if !self.busy && self.store.chats[self.selected].messages.last().is_some_and(|m| m.user) {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.loading && self.models.contains(&self.store.model), egui::Button::new("Réessayer le dernier message")).clicked() { self.retry(ctx); }
+                    if ui.button("Changer de modèle").clicked() { self.page = Page::Models; }
+                });
+            }
             Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(!self.busy,egui::Button::new("+")).clicked(){self.import();}
@@ -231,6 +254,7 @@ impl eframe::App for Studio {
                 Page::Models => {
                     ui.heading("Modèles gratuits OpenCode");
                     ui.label("Catalogue chargé depuis le client officiel. Aucun modèle payant proposé.");
+                    if ui.button("Retour à la conversation").clicked() { self.page = Page::Chat; }
                     if ui.add_enabled(!self.busy&&!self.loading,egui::Button::new("Actualiser le catalogue")).clicked(){self.refresh(ctx);}
                     if self.loading{ui.spinner();}
                     for m in &self.models {
@@ -257,7 +281,7 @@ impl eframe::App for Studio {
                 }
                 Page::Settings => {
                     ui.heading("Paramètres");
-                    ui.label("Open Chat Studio 0.1.0 — Windows x64");
+                    ui.label("Open Chat Studio 0.1.1 — Windows x64");
                     ui.label("Moteur : OpenCode CLI officiel. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}

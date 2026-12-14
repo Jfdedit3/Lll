@@ -11,7 +11,10 @@ Télécharger OpenChatStudio-Setup-x64.exe dans Releases ou dans les artefacts d
 - Historique local, recherche, nouveau chat, prompts prédéfinis, import de texte et code, copie, arrêt de requête. Les prompts et documents sont envoyés au service OpenCode. L'historique de l'application est en clair dans %LOCALAPPDATA%/OpenChatStudio/history.json; les sessions archivées du CLI peuvent aussi rester sur le PC.
 - Réponses affichées à la fin de la requête (pas encore de streaming). Pas de PDF, images, microphone ni Markdown enrichi dans cette version. Les modèles et quotas gratuits sont déterminés par OpenCode.
 
+## Quota gratuit
+Une erreur de quota vient d'OpenCode. L'application la traduit et propose de choisir un autre modèle gratuit puis de réessayer le dernier message, sans le dupliquer. Plusieurs modèles peuvent partager le même quota. Aucun contournement ni basculement automatique vers un modèle payant.
+
 ## Build
-Sur Windows x64 : cargo test puis cargo build --release. Placer le CLI V2 officiel opencode.exe à côté de l'exécutable pour lancer l'application. GitHub Actions télécharge le CLI officiel et assemble l'installateur avec Inno Setup; le premier build réussi publie une préversion v0.1.0. Les builds suivants restent disponibles dans Actions.
+Sur Windows x64 : cargo test puis cargo build --release. Placer le CLI V2 officiel opencode.exe à côté de l'exécutable pour lancer l'application. GitHub Actions télécharge le CLI officiel et assemble l'installateur avec Inno Setup; le premier build réussi publie une préversion v0.1.1. Les builds suivants restent disponibles dans Actions.
 
 Documentation OpenCode : https://opencode.ai/docs/cli/commands/ et https://opencode.ai/docs/models/.

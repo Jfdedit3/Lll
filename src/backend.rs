@@ -43,6 +43,44 @@ pub fn login() -> Result<()> {
     cmd.creation_flags(0x10);
     cmd.args(["auth", "login", "opencode"]).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
+pub fn strip_terminal_codes(input: &str) -> String {
+    let mut result = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    for ch in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&ch) { break; }
+                    }
+                }
+                Some(']') => {
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' { break; }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next(); break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
+            result.push(c);
+        }
+    }
+    result
+}
+fn format_failure(detail: &str, status: &str) -> String {
+    let clean = strip_terminal_codes(detail);
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("free usage limit reached") || lower.contains("free usage limit exceeded") {
+        return "Quota gratuit OpenCode atteint. Choisissez un autre modèle gratuit disponible, puis cliquez sur Réessayer, ou attendez le renouvellement du quota. Plusieurs modèles peuvent partager la même limite. Aucun modèle payant ne sera utilisé automatiquement.".into();
+    }
+    if lower.contains("rate limit") || lower.contains("too many requests") {
+        return "OpenCode signale une limite de requêtes. Réessayez plus tard, sans changer automatiquement de fournisseur.".into();
+    }
+    format!("OpenCode ({status}) : {}", clean.trim())
+}
 fn run(args: &[&str], cancel: &AtomicBool, timeout: Duration) -> Result<String> {
     let mut cmd = command()?;
     #[cfg(windows)]
@@ -65,10 +103,11 @@ fn run(args: &[&str], cancel: &AtomicBool, timeout: Duration) -> Result<String> 
             Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
         }
     };
-    let stdout = String::from_utf8_lossy(&a.join().unwrap_or_default()).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&b.join().unwrap_or_default()).trim().to_owned();
+    let stdout = strip_terminal_codes(&String::from_utf8_lossy(&a.join().unwrap_or_default())).trim().to_owned();
+    let stderr = strip_terminal_codes(&String::from_utf8_lossy(&b.join().unwrap_or_default())).trim().to_owned();
     if !status.success() {
-        return Err(format!("OpenCode ({status}) : {}", if stderr.is_empty() { &stdout } else { &stderr }));
+        let detail = format!("{stderr}\n{stdout}");
+        return Err(format_failure(&detail, &status.to_string()));
     }
     if stdout.is_empty() { return Err(format!("Réponse vide. {stderr}")); }
     Ok(stdout)
@@ -107,6 +146,15 @@ mod tests {
     use super::*;
     #[test] fn filters_paid_and_other_providers() {
         assert_eq!(parse_models("opencode/iceman-free\nopencode/paid\nopenrouter/foo-free\nopencode/iceman-free\nopencode-go/test-free"), vec!["opencode-go/test-free", "opencode/iceman-free"]);
+    }
+    #[test] fn removes_ansi_and_osc() {
+        assert_eq!(strip_terminal_codes("\x1b[91mErreur\x1b[0m\n\x1b]0;title\x07OK"), "Erreur\nOK");
+        assert_eq!(strip_terminal_codes("Bonjour \u{1f600}\n"), "Bonjour \u{1f600}\n");
+    }
+    #[test] fn explains_quota() {
+        let error = format_failure("\x1b[91mError: Free usage limit reached.\x1b[0m", "1");
+        assert!(error.contains("Quota gratuit"));
+        assert!(!error.contains('\x1b'));
     }
     #[test] fn rejects_injection() {
         assert!(!is_free("opencode/foo-free --auto"));
