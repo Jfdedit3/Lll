@@ -19,7 +19,7 @@ pub struct Snapshot {
     pub path: PathBuf,
     pub previous: Option<String>,
 }
-fn reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() { return true; }
     #[cfg(windows)]
     { meta.file_attributes() & 0x400 != 0 }
@@ -31,7 +31,7 @@ pub fn grant_root(path: &Path) -> backend::Result<PathBuf> {
     if !path.is_dir() || path.parent().is_none() { return Err("Choisissez un dossier de projet, pas un disque entier.".into()); }
     Ok(path)
 }
-fn protected(name: &str) -> bool {
+pub(crate) fn protected(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n == ".git" || n == ".ssh" || n == ".aws" || n == ".gnupg" || n == ".env" ||
     n.starts_with(".env.") || n == "node_modules" || n == "target" ||
