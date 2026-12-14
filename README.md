@@ -17,6 +17,9 @@ OpenCode reste disponible gratuitement selon ses quotas. Dans Fournisseurs, sél
 ## Modes Chat et Build
 Chat est le mode conversationnel sans accès automatique aux fichiers. Build permet de choisir un dossier de projet pour la session, sélectionner un fichier texte existant ou nouveau, confirmer sa lecture et son envoi au fournisseur sélectionné, puis examiner le code complet proposé et autoriser son écriture. Les fichiers hors du dossier, certains chemins sensibles, les fichiers binaires et les fichiers trop volumineux sont refusés. Les modifications concurrentes détectées avant l'écriture sont refusées. Ce contrôle applicatif n'est pas un sandbox Windows et ne protège pas contre tous les changements de chemins concurrents. Le terminal PowerShell est ouvert uniquement sur confirmation et reste manuel, avec vos droits Windows normaux. Pas d'exécution de commandes IA, de scan récursif, ni de modifications multi-fichiers autonomes. Les accès au dossier ne sont pas conservés après fermeture. Les fichiers envoyés sont transmis au fournisseur actif; vérifiez qu'ils ne contiennent pas de secrets. OpenCode conserve ses limites de longueur de prompt.
 
+## Interface
+Sélecteur de modèles dans une fenêtre indépendante, liste virtualisée, recherche, filtre OpenRouter gratuit et filtre API uniquement. Barre latérale compacte, accueil et cartes centrés, zone de saisie arrondie. Interface Rust native.
+
 ## Découverte des modèles
 Les fournisseurs externes chargent leur catalogue API, y compris les alias. xAI interroge aussi /v1/language-models. Les fournisseurs connus complètent le résultat avec le catalogue public Models.dev, sans transmettre la clé API à ce site. Les modèles publics absents du résultat authentifié sont marqués « catalogue non vérifié » : leur disponibilité réelle et leur compatibilité Chat Completions dépendent de la clé et du fournisseur. Les alias peuvent désigner un seul modèle sous plusieurs noms. Le nombre d'identifiants API et de références non vérifiées est affiché. Actualiser réinitialise le filtre de recherche. OpenCode reste limité à son catalogue gratuit existant.
 
@@ -24,6 +27,6 @@ Les fournisseurs externes chargent leur catalogue API, y compris les alias. xAI 
 Une erreur de quota vient d'OpenCode. L'application la traduit et propose de choisir un autre modèle gratuit puis de réessayer le dernier message, sans le dupliquer. Plusieurs modèles peuvent partager le même quota. Aucun contournement ni basculement automatique vers un modèle payant.
 
 ## Build
-Sur Windows x64 : cargo test puis cargo build --release. Placer le CLI V2 officiel opencode.exe à côté de l'exécutable pour lancer l'application. GitHub Actions télécharge le CLI officiel et assemble l'installateur avec Inno Setup; le premier build réussi publie une préversion v0.3.1. Les builds suivants restent disponibles dans Actions.
+Sur Windows x64 : cargo test puis cargo build --release. Placer le CLI V2 officiel opencode.exe à côté de l'exécutable pour lancer l'application. GitHub Actions télécharge le CLI officiel et assemble l'installateur avec Inno Setup; le premier build réussi publie une préversion v0.3.2. Les builds suivants restent disponibles dans Actions.
 
 Documentation OpenCode : https://opencode.ai/docs/cli/commands/ et https://opencode.ai/docs/models/.

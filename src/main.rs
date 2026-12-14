@@ -8,7 +8,7 @@ use eframe::egui::{self, Color32, RichText, Vec2, Frame, Margin, CornerRadius};
 use serde::{Deserialize, Serialize};
 use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, thread};
 
-const BG: Color32 = Color32::from_rgb(18,18,19);
+const BG: Color32 = Color32::from_rgb(17,17,18);
 const SIDE: Color32 = Color32::from_rgb(14,14,15);
 const SURFACE: Color32 = Color32::from_rgb(31,31,33);
 const MUTED: Color32 = Color32::from_rgb(155,155,160);
@@ -31,6 +31,7 @@ struct Studio {
     api_key: String, custom_draft: String, manual_model: String, model_search: String,
     workspace: build::Workspace,
     unverified_models: Vec<String>, catalog_note: String,
+    picker_open: bool, picker_search: String, picker_free: bool, picker_verified: bool,
 }
 impl Studio {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -44,8 +45,12 @@ impl Studio {
         visuals.override_text_color = Some(Color32::from_rgb(232,232,235));
         cc.egui_ctx.set_visuals(visuals);
         let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(8., 10.);
-        style.spacing.button_padding = Vec2::new(12., 8.);
+        style.spacing.item_spacing = Vec2::new(8., 6.);
+        style.spacing.button_padding = Vec2::new(10., 6.);
+        style.spacing.interact_size.y = 30.;
+        style.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(14.));
+        style.text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(14.));
+        style.text_styles.insert(egui::TextStyle::Heading,egui::FontId::proportional(24.));
         cc.egui_ctx.set_style(style);
         let mut store: Store = fs::read(backend::data_dir().join("history.json")).ok()
             .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -57,7 +62,7 @@ impl Studio {
         let mut app = Self { store, selected, page: Page::Chat, models: vec![], draft: String::new(),
             search: String::new(), status: String::new(), busy: false, loading: false, doc: None, tx, rx,
             cancel: Arc::new(AtomicBool::new(false)), sidebar: true,
-            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new(), workspace: build::Workspace::default(), unverified_models: Vec::new(), catalog_note: String::new() };
+            api_key: String::new(), custom_draft, manual_model: String::new(), model_search: String::new(), workspace: build::Workspace::default(), unverified_models: Vec::new(), catalog_note: String::new(), picker_open: false, picker_search: String::new(), picker_free: false, picker_verified: false };
         app.refresh(&cc.egui_ctx);
         app
     }
@@ -87,6 +92,7 @@ impl Studio {
     fn set_provider(&mut self, provider: Provider, ctx: &egui::Context) {
         if self.busy || self.loading || self.store.provider == provider { return; }
         self.store.provider = provider;
+        self.picker_open=false;self.picker_search.clear();self.picker_free=false;self.picker_verified=false;
         self.store.model.clear(); self.models.clear(); self.unverified_models.clear(); self.catalog_note.clear(); self.api_key.clear(); self.manual_model.clear();
         self.model_search.clear(); self.status.clear(); self.save();
         if provider == Provider::OpenCode || provider.connected(&self.store.custom_base) { self.refresh(ctx); }
@@ -185,64 +191,114 @@ impl Studio {
         }
     }
     fn nav(&mut self, ui: &mut egui::Ui, name: &str, page: Page) {
-        if ui.add_enabled(!self.busy, egui::Button::new(name).min_size(Vec2::new(ui.available_width(),35.)).fill(if self.page==page {SURFACE} else {SIDE})).clicked() { self.page = page; }
+        if ui.add_enabled(!self.busy,egui::Button::new(name).frame(self.page==page).min_size(Vec2::new(0.,30.))).clicked(){self.page=page;}
     }
     fn side(&mut self, ctx: &egui::Context) {
         if !self.sidebar {return;}
-        egui::SidePanel::left("sidebar").exact_width(232.).resizable(false)
-            .frame(Frame::new().fill(SIDE).inner_margin(Margin::same(13))).show(ctx, |ui| {
-            ui.horizontal(|ui| { ui.label(RichText::new("◉").size(25.)); ui.label(RichText::new("Open Chat Studio").size(17.).strong()); if ui.small_button("‹").clicked() {self.sidebar=false;} });
-            ui.add_space(12.);
-            if ui.add_enabled(!self.busy, egui::Button::new("+  Nouveau chat").min_size(Vec2::new(ui.available_width(), 36.))).clicked() { self.new_chat(); }
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Rechercher un chat").desired_width(f32::INFINITY));
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy, egui::Button::new("Chat").selected(self.page==Page::Chat)).clicked() { self.page=Page::Chat; }
-                if ui.add_enabled(!self.busy, egui::Button::new("Build").selected(self.page==Page::Build)).clicked() { self.page=Page::Build; }
+        egui::SidePanel::left("sidebar").exact_width(244.).resizable(false)
+            .frame(Frame::new().fill(SIDE).inner_margin(Margin::same(14))).show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("profile").frame(Frame::new().fill(SIDE).inner_margin(Margin::same(4))).show_inside(ui, |ui| {
+                ui.horizontal(|ui|{
+                    let (r,_)=ui.allocate_exact_size(Vec2::splat(28.),egui::Sense::hover());
+                    ui.painter().circle_filled(r.center(),14.,Color32::from_rgb(49,54,61));
+                    ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,"U",egui::FontId::proportional(14.),Color32::WHITE);
+                    ui.painter().circle_filled(r.right_bottom()-Vec2::splat(3.),4.,Color32::LIGHT_GREEN);
+                    ui.label("Utilisateur local");
+                    if ui.button("⚙").on_hover_text("Paramètres").clicked(){self.page=Page::Settings;}
+                });
             });
-            self.nav(ui, "Workspace", Page::Workspace);
-            self.nav(ui, "Modèles", Page::Models);
-            self.nav(ui, "Fournisseurs", Page::Providers);
-            self.nav(ui, "Prompts", Page::Prompts);
-            self.nav(ui, "Documents", Page::Documents);
-            ui.add_space(8.); ui.label(RichText::new("Chats").color(MUTED)); ui.separator();
-            egui::TopBottomPanel::bottom("profile").frame(Frame::new().fill(SIDE)).show_inside(ui, |ui| {
-                ui.horizontal(|ui| { ui.label(RichText::new("●").color(Color32::LIGHT_GREEN)); ui.label("Utilisateur local"); if ui.button("Paramètres").clicked() {self.page=Page::Settings;} });
+            ui.horizontal(|ui|{
+                let (r,_)=ui.allocate_exact_size(Vec2::splat(29.),egui::Sense::hover());
+                ui.painter().circle_filled(r.center(),14.5,Color32::WHITE);
+                ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,"OI",egui::FontId::proportional(16.),SIDE);
+                ui.label(RichText::new("Open Chat Studio").size(15.).strong());
+                if ui.add(egui::Button::new("‹").frame(false)).clicked(){self.sidebar=false;}
             });
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (i,c) in self.store.chats.iter().enumerate().rev() {
-                    if c.title.is_empty() || !c.title.to_lowercase().contains(&self.search.to_lowercase()) {continue;}
-                    if ui.add_enabled(!self.busy, egui::Button::new(&c.title).selected(i==self.selected).min_size(Vec2::new(ui.available_width(),30.))).clicked() {self.selected=i; self.page=Page::Chat; self.doc=None; self.draft.clear();}
+            ui.add_space(16.);
+            if ui.add_enabled(!self.busy,egui::Button::new("+   Nouveau chat").frame(false).min_size(Vec2::new(0.,32.))).clicked(){self.new_chat();}
+            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Rechercher").desired_width(f32::INFINITY).margin(Margin::same(8)));
+            ui.add_space(5.);
+            ui.horizontal(|ui|{
+                if ui.add_enabled(!self.busy,egui::Button::new("Chat").selected(self.page==Page::Chat).min_size(Vec2::new(93.,30.))).clicked(){self.page=Page::Chat;}
+                if ui.add_enabled(!self.busy,egui::Button::new("Build").selected(self.page==Page::Build).min_size(Vec2::new(93.,30.))).clicked(){self.page=Page::Build;}
+            });
+            ui.add_space(6.);
+            self.nav(ui,"▦   Workspace",Page::Workspace);
+            self.nav(ui,"◇   Modèles",Page::Models);
+            self.nav(ui,"⊕   Fournisseurs",Page::Providers);
+            self.nav(ui,"✎   Prompts",Page::Prompts);
+            self.nav(ui,"▤   Documents",Page::Documents);
+            ui.add_space(14.);ui.label(RichText::new("Chats").color(MUTED).size(12.));
+            egui::ScrollArea::vertical().id_salt("history").show(ui,|ui|{
+                for (i,c) in self.store.chats.iter().enumerate().rev(){
+                    if c.title.is_empty()||!c.title.to_lowercase().contains(&self.search.to_lowercase()){continue;}
+                    if ui.add_enabled(!self.busy,egui::Button::new(short_label(&c.title,28)).frame(i==self.selected)).on_hover_text(&c.title).clicked(){self.selected=i;self.page=Page::Chat;self.doc=None;self.draft.clear();}
                 }
             });
         });
     }
     fn header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("header").frame(Frame::new().fill(BG).inner_margin(Margin::same(12))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if !self.sidebar && ui.button("☰").clicked() {self.sidebar=true;}
-                let mut provider = self.store.provider;
-                ui.add_enabled_ui(!self.busy && !self.loading, |ui| {
-                    egui::ComboBox::from_id_salt("provider").selected_text(provider.name()).show_ui(ui, |ui| {
-                        for p in Provider::ALL { ui.selectable_value(&mut provider, p, p.name()); }
+            ui.horizontal_wrapped(|ui| {
+                if !self.sidebar && ui.button("☰").clicked(){self.sidebar=true;}
+                let mut provider=self.store.provider;
+                ui.add_enabled_ui(!self.busy&&!self.loading,|ui|{
+                    egui::ComboBox::from_id_salt("provider").selected_text(provider.name()).show_ui(ui,|ui|{
+                        for p in Provider::ALL {ui.selectable_value(&mut provider,p,p.name());}
                     });
                 });
-                self.set_provider(provider, ctx);
-                ui.add_enabled_ui(!self.busy && !self.loading, |ui| {
-                    egui::ComboBox::from_id_salt("model").width(240.).selected_text(if self.store.model.is_empty() {"Choisir un modèle"} else {self.store.model.as_str()}).show_ui(ui, |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.model_search).hint_text("Filtrer les modèles"));
-                        egui::ScrollArea::vertical().max_height(320.).show(ui, |ui| {
-                            for m in &self.models {
-                                if m.to_lowercase().contains(&self.model_search.to_lowercase()) { let label=if self.unverified_models.contains(m){format!("{m} • catalogue")}else{m.clone()}; ui.selectable_value(&mut self.store.model, m.clone(), label); }
-                            }
-                        });
-                    });
-                });
-                if ui.add_enabled(!self.busy, egui::Button::new("+")).clicked() {self.new_chat();}
-                if ui.add_enabled(!self.busy && !self.loading, egui::Button::new("Actualiser")).clicked() {self.refresh(ctx);}
-                if ui.button("Paramètres").clicked() {self.page=Page::Settings;}
-                if ui.button("Fournisseurs").clicked() { self.page=Page::Providers; }
+                self.set_provider(provider,ctx);
+                let name=if self.store.model.is_empty(){"Choisir un modèle".to_owned()}else{short_label(&self.store.model,32)};
+                if ui.add_enabled(!self.busy,egui::Button::new(format!("{name}  ▾")).min_size(Vec2::new(220.,32.))).on_hover_text(&self.store.model).clicked(){
+                    self.picker_open=true;self.picker_search.clear();
+                }
+                if ui.add_enabled(!self.busy,egui::Button::new("+").frame(false)).on_hover_text("Nouveau chat").clicked(){self.new_chat();}
+                if ui.add_enabled(!self.busy&&!self.loading,egui::Button::new("↻").frame(false)).on_hover_text("Actualiser les modèles").clicked(){self.refresh(ctx);}
+                if ui.add(egui::Button::new("⚙").frame(false)).on_hover_text("Paramètres").clicked(){self.page=Page::Settings;}
             });
         });
+    }
+    fn model_picker(&mut self, ctx: &egui::Context) {
+        if !self.picker_open{return;}
+        if self.busy || ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.picker_open=false;return;}
+        let mut open=self.picker_open;
+        let mut choice=None;
+        let width=(ctx.screen_rect().width()-60.).clamp(280.,640.);
+        let height=(ctx.screen_rect().height()-240.).clamp(120.,420.);
+        egui::Window::new("Choisir un modèle").id(egui::Id::new("large_model_picker"))
+            .open(&mut open).anchor(egui::Align2::CENTER_CENTER,Vec2::ZERO)
+            .collapsible(false).resizable(true).default_width(width).default_height(height+130.)
+            .show(ctx,|ui|{
+                ui.set_min_width(width-20.);
+                ui.horizontal(|ui|{
+                    ui.label(RichText::new(self.store.provider.name()).strong().size(17.));
+                    ui.label(RichText::new(format!("{} modèles",self.models.len())).color(MUTED));
+                    if ui.add_enabled(!self.loading,egui::Button::new("Actualiser")).clicked(){self.refresh(ctx);}
+                });
+                ui.add(egui::TextEdit::singleline(&mut self.picker_search).hint_text("Rechercher un modèle…").desired_width(f32::INFINITY).margin(Margin::same(9)));
+                ui.horizontal(|ui|{
+                    if self.store.provider==Provider::OpenRouter{ui.checkbox(&mut self.picker_free,"Gratuits (:free)");}
+                    ui.checkbox(&mut self.picker_verified,"API uniquement");
+                    if ui.button("Effacer les filtres").clicked(){self.picker_search.clear();self.picker_free=false;self.picker_verified=false;}
+                });
+                if self.loading{ui.spinner();ui.label("Chargement du catalogue…");}
+                let query=self.picker_search.to_lowercase();
+                let free=self.store.provider==Provider::OpenRouter&&self.picker_free;
+                let visible:Vec<&String>=self.models.iter().filter(|m|m.to_lowercase().contains(&query)&&(!free||m.ends_with(":free")||m.as_str()=="openrouter/free")&&(!self.picker_verified||!self.unverified_models.contains(m))).collect();
+                ui.label(RichText::new(format!("{} résultat(s)",visible.len())).color(MUTED));
+                if visible.is_empty(){ui.label(if self.loading{"Chargement…"}else{"Aucun résultat. Effacez les filtres ou vérifiez votre fournisseur."});}
+                let count=visible.len();
+                egui::ScrollArea::vertical().id_salt("large_model_list").auto_shrink([false,false]).max_height(height).show_rows(ui,38.,count,|ui,range|{
+                    for idx in range{
+                        let m=visible[idx];
+                        let label=if self.unverified_models.contains(m){format!("{m}  • catalogue")}else{m.clone()};
+                        if ui.add_enabled(!self.loading,egui::Button::new(label).selected(self.store.model==*m).min_size(Vec2::new(ui.available_width(),34.))).on_hover_text(m.as_str()).clicked(){choice=Some(m.clone());}
+                    }
+                });
+                if !self.catalog_note.is_empty(){ui.label(RichText::new(&self.catalog_note).size(11.).color(MUTED));}
+            });
+        self.picker_open=open;
+        if let Some(model)=choice{self.store.model=model;self.picker_open=false;self.save();}
     }
     fn build_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Build — assistant de développement");
@@ -316,24 +372,38 @@ impl Studio {
         }
         if !self.status.is_empty(){ui.label(&self.status);}
     }
-    fn welcome(&mut self, ui: &mut egui::Ui) {
-        ui.add_space((ui.available_height()*0.22).max(15.));
-        ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(72.), egui::Sense::hover());
-            ui.painter().circle_filled(rect.center(), 36., Color32::WHITE);
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "OI", egui::FontId::proportional(34.), SIDE);
-            ui.add_space(13.);
+    fn welcome(&mut self,ui:&mut egui::Ui){
+        let wide=ui.available_width();
+        let card_w=((wide-56.)/4.).clamp(105.,190.);
+        let columns=if wide>=600.{4}else{2};
+        let group_w=(card_w*columns as f32+12.*(columns-1) as f32).min(wide);
+        ui.add_space((ui.available_height()*0.25).max(12.));
+        ui.vertical_centered(|ui|{
+            let (r,_)=ui.allocate_exact_size(Vec2::splat(70.),egui::Sense::hover());
+            ui.painter().circle_filled(r.center(),35.,Color32::WHITE);
+            ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,"OI",egui::FontId::proportional(34.),SIDE);
+            ui.add_space(15.);
             ui.label(RichText::new("Bienvenue sur Open Chat Studio").size(30.).strong());
+            ui.add_space(6.);
             ui.label(RichText::new("Commencez une nouvelle conversation pour discuter avec votre modèle.").size(16.).color(MUTED));
-            ui.add_space(24.);
-            let width = ((ui.available_width()-32.)/4.).clamp(110.,190.);
-            ui.horizontal_wrapped(|ui| {
-                for (label,page) in [("+  Nouveau chat",Page::Chat),("Explorer les modèles",Page::Models),("Parcourir les prompts",Page::Prompts),("Importer un document",Page::Documents)] {
-                    if ui.add_sized([width,70.], egui::Button::new(label)).clicked() {
-                        if page==Page::Documents {self.import();} else {self.page=page;}
+            ui.add_space(28.);
+            let cards=[("+","Nouveau chat",Page::Chat),("◇","Explorer les modèles",Page::Models),("▤","Parcourir les prompts",Page::Prompts),("↑","Importer un document",Page::Documents)];
+            for group in cards.chunks(columns){
+                ui.horizontal(|ui|{
+                    ui.add_space(((ui.available_width()-group_w)/2.).max(0.));
+                    for (n,(symbol,label,page)) in group.iter().enumerate(){
+                        if n>0{ui.add_space(4.);}
+                        let (rect,response)=ui.allocate_exact_size(Vec2::new(card_w,78.),egui::Sense::click());
+                        let fill=if response.hovered(){Color32::from_rgb(43,43,45)}else{SURFACE};
+                        ui.painter().rect_filled(rect,14.,fill);
+                        ui.painter().rect_stroke(rect,14.,egui::Stroke::new(1.,Color32::from_rgb(51,51,54)),egui::StrokeKind::Inside);
+                        ui.painter().text(rect.center_top()+Vec2::new(0.,23.),egui::Align2::CENTER_CENTER,*symbol,egui::FontId::proportional(23.),Color32::WHITE);
+                        ui.painter().text(rect.center_top()+Vec2::new(0.,55.),egui::Align2::CENTER_CENTER,*label,egui::FontId::proportional(if card_w<145.{11.}else{13.}),Color32::WHITE);
+                        if response.clicked(){match page{Page::Documents=>self.import(),Page::Models=>{self.picker_open=true;self.picker_search.clear();},Page::Chat=>self.new_chat(),_=>self.page=*page}}
                     }
-                }
-            });
+                });
+                ui.add_space(6.);
+            }
         });
     }
     fn chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -350,15 +420,18 @@ impl Studio {
                 });
             }
             if self.store.provider != Provider::OpenCode { ui.label(RichText::new("API externe : facturation possible. Le contexte de ce chat est envoyé au fournisseur sélectionné.").color(MUTED)); }
-            Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(18)).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+            ui.set_max_width(850.);
+            Frame::new().fill(SURFACE).stroke(egui::Stroke::new(1.,Color32::from_rgb(55,55,57))).corner_radius(CornerRadius::same(24)).inner_margin(Margin::same(8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!self.busy,egui::Button::new("+")).clicked(){self.import();}
+                    if ui.add_enabled(!self.busy,egui::Button::new("+").frame(false)).on_hover_text("Joindre un fichier").clicked(){self.import();}
                     let w=(ui.available_width()-100.).max(80.);
-                    ui.add_sized([w,48.],egui::TextEdit::multiline(&mut self.draft).hint_text("Envoyer un message…").desired_rows(2));
+                    ui.add_sized([w,36.],egui::TextEdit::multiline(&mut self.draft).frame(false).hint_text("Envoyer un message…").desired_rows(1));
                     if self.busy {
                         if ui.button("Arrêter").clicked(){self.cancel.store(true,Ordering::Relaxed);}
-                    } else if ui.add_enabled(!self.loading && !self.draft.trim().is_empty(),egui::Button::new("Envoyer")).clicked(){self.send(ctx);}
+                    } else if ui.add_enabled(!self.loading && !self.draft.trim().is_empty(),egui::Button::new("↑").min_size(Vec2::splat(32.))).on_hover_text("Envoyer").clicked(){self.send(ctx);}
                 });
+            });
             });
             ui.vertical_centered(|ui| {ui.label(RichText::new("Les modèles peuvent faire des erreurs. Vérifiez les informations importantes.").size(11.).color(MUTED));});
         });
@@ -492,7 +565,7 @@ impl eframe::App for Studio {
                 }
                 Page::Settings => {
                     ui.heading("Paramètres");
-                    ui.label("Open Chat Studio 0.3.1 — Windows x64");
+                    ui.label("Open Chat Studio 0.3.2 — Windows x64");
                     ui.label("Moteurs : OpenCode CLI officiel et API HTTPS des fournisseurs sélectionnés. Les données de conversation sont enregistrées localement, et les prompts sont envoyés au fournisseur du modèle.");
                     ui.label(backend::data_dir().display().to_string());
                     if ui.button("Connexion OpenCode (terminal)").clicked(){self.status=backend::login().err().unwrap_or_else(||"Terminez la connexion puis actualisez les modèles.".into());}
@@ -504,9 +577,16 @@ impl eframe::App for Studio {
                 }
             }
         });
+        self.model_picker(ctx);
     }
 }
 impl Drop for Studio {fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed);self.save();}}
+fn short_label(s:&str,n:usize)->String{
+    let mut chars=s.chars();
+    let mut out:String=chars.by_ref().take(n).collect();
+    if chars.next().is_some(){out.push('…');}
+    out
+}
 fn main() -> eframe::Result<()> {
     eframe::run_native("Open Chat Studio", eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.,850.]).with_min_inner_size([850.,580.]),
